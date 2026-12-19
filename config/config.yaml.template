@@ -23,9 +23,9 @@ binance:
   timeframe: "1h"
   capital: 1000.0
   leverage: 10
-  risk_per_trade: 0.01        # fraction of capital risked per trade at the stop
-  max_concurrent_trades: 2   # BTC + ETH can both hold a position (2% total risk)
-  max_drawdown_pct: 0.20      # halt new entries after losing this fraction of capital (backtest max drawdown BTC+ETH 2022-2026: 17.5%)
+  risk_per_trade: 0.02        # fraction of capital risked per trade at the stop (backtest 2022-2026: 1% -> +18%/yr, 2% -> +29%/yr)
+  max_concurrent_trades: 2   # BTC + ETH can both hold a position (4% total risk at 2% per trade)
+  max_drawdown_pct: 0.35      # halt new entries after losing this fraction of capital since start (worst backtest drawdown at 2% risk: ~350 USDT on 1000)
 
 # Trading strategy. "trend_breakout" = 4h trend following (EMA regime + Donchian breakout,
 # ATR stop trailed at each closed bar, no fixed take-profit). "lstm" = legacy LSTM signals
