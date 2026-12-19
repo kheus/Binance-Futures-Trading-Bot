@@ -1,11 +1,13 @@
 ﻿<#
 .SYNOPSIS
-  Start the trading bot stack on Windows: Kafka, the candle producer and the bot, each in its
-  own PowerShell window. Anything already running is left alone (no duplicates).
+  Start the trading bot stack on Windows: Kafka, the candle producer, the bot and the web
+  dashboard (http://127.0.0.1:8050), each in its own PowerShell window. Anything already
+  running is left alone (no duplicates).
 
 .EXAMPLE
   .\scripts\start_bot.ps1                        # testnet database (trading_bot_testnet)
   .\scripts\start_bot.ps1 -DbName trading_bot    # the database from config/config.yaml
+  .\scripts\start_bot.ps1 -NoBrowser             # do not open the dashboard in the browser
 
   Which Binance network is used (testnet or live) is decided ONLY by binance.base_url in
   config/config.yaml. To stop: Ctrl+C (or close) in each window. Open positions keep their
@@ -13,6 +15,7 @@
 #>
 param(
     [string]$DbName = "trading_bot_testnet",
+    [switch]$NoBrowser,
     [string]$KafkaHome = $(if ($env:KAFKA_HOME) { $env:KAFKA_HOME } else { Join-Path $env:USERPROFILE "kafka" })
 )
 $ErrorActionPreference = "Stop"
@@ -76,3 +79,14 @@ if (Test-PythonRunning "main_bot.py") {
     Start-Window "Bot - main" ($pyEnv + "`$env:BOT_DB_NAME = '$DbName'; & '$python' -u src\processing_core\main_bot.py")
     Write-Host "Bot             : started - logs also in logs\main_bot.log"
 }
+
+# 4) Web dashboard (read-only, local only)
+if (Test-PortListening 8050) {
+    Write-Host "Dashboard       : already running"
+} else {
+    Start-Window "Bot - dashboard" ($pyEnv + "`$env:BOT_DB_NAME = '$DbName'; & '$python' -u -m src.dashboard.app")
+    for ($i = 0; $i -lt 30 -and -not (Test-PortListening 8050); $i++) { Start-Sleep 1 }
+    Write-Host "Dashboard       : $(if (Test-PortListening 8050) { 'started' } else { 'not answering yet - check its window' })"
+}
+Write-Host "Dashboard URL   : http://127.0.0.1:8050"
+if (-not $NoBrowser) { Start-Process "http://127.0.0.1:8050" }

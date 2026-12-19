@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS trades (
     status VARCHAR(20) DEFAULT 'new'
 );
 CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades(timestamp);
+-- strategy: which strategy opened the trade (NULL = before this column existed).
+-- closed_at: when the close was booked (the dashboard's equity curve is drawn over it).
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS strategy VARCHAR(30);
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP WITH TIME ZONE;
 CREATE INDEX IF NOT EXISTS idx_trades_trade_id ON trades(trade_id);
 
 -- Migration for existing trades table (add exit_price and trade_id if missing)

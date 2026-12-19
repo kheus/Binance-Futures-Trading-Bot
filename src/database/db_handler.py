@@ -169,8 +169,8 @@ def insert_or_update_order(order):
 
 def insert_trade(trade_data):
     query = """
-    INSERT INTO trades (order_id, symbol, side, quantity, price, exit_price, stop_loss, take_profit, timestamp, pnl, is_trailing, trade_id, status)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, to_timestamp(%s / 1000.0), %s, %s, %s, %s)
+    INSERT INTO trades (order_id, symbol, side, quantity, price, exit_price, stop_loss, take_profit, timestamp, pnl, is_trailing, trade_id, status, strategy)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, to_timestamp(%s / 1000.0), %s, %s, %s, %s, %s)
     ON CONFLICT (trade_id) DO UPDATE
     SET order_id = EXCLUDED.order_id,
         side = EXCLUDED.side,
@@ -182,7 +182,8 @@ def insert_trade(trade_data):
         timestamp = EXCLUDED.timestamp,
         pnl = EXCLUDED.pnl,
         is_trailing = EXCLUDED.is_trailing,
-        status = EXCLUDED.status
+        status = EXCLUDED.status,
+        strategy = COALESCE(EXCLUDED.strategy, trades.strategy)
     """
     conn = None
     try:
@@ -201,7 +202,8 @@ def insert_trade(trade_data):
                 float(trade_data.get('pnl', 0.0)),
                 bool(trade_data.get('is_trailing', False)),
                 str(trade_data['trade_id']),
-                str(trade_data.get('status', 'new'))  # Default to 'new' if not provided
+                str(trade_data.get('status', 'new')),  # Default to 'new' if not provided
+                trade_data.get('strategy')
             )
             logger.debug(f"[insert_trade] Executing for {trade_data['symbol']}, order_id: {trade_data['order_id']}, trade_id: {trade_data['trade_id']}")
             cur.execute(query, params)
@@ -666,14 +668,15 @@ def update_trade_on_close(symbol, trade_id, close_price, pnl=None, reason=None, 
         if pnl is None and all(v is not None for v in [entry_price, close_price, quantity, leverage, side]):
             pnl = calculate_real_pnl(entry_price, close_price, quantity, leverage, side)
 
-        # schema.sql's trades table has exit_price/pnl/status - not close_price/close_reason/
-        # closed_at, which don't exist as columns. Using them made every close silently fail.
+        # schema.sql's trades table has exit_price/pnl/status/closed_at - not close_price/
+        # close_reason, which don't exist as columns. Using them made every close silently fail.
         query = """
         UPDATE trades
         SET
             status = 'CLOSED',
             exit_price = %s,
-            pnl = %s
+            pnl = %s,
+            closed_at = NOW()
         WHERE symbol = %s AND trade_id = %s
         RETURNING trade_id
         """

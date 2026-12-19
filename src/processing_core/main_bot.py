@@ -56,6 +56,9 @@ log_file = "logs/main_bot.log"
 file_handler = RotatingFileHandler(log_file, maxBytes=2_000_000, backupCount=5)
 file_formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 file_handler.setFormatter(file_formatter)
+# DEBUG includes every raw Binance response: at that level the 2 MB file rotated every few
+# minutes and the trade history in it was lost. The console window keeps DEBUG.
+file_handler.setLevel(logging.INFO)
 
 # === Console avec couleurs (via rich) ===
 console_handler = RichHandler(rich_tracebacks=True, markup=True)
@@ -257,7 +260,7 @@ def _close_tracked_position(symbol, exit_price, source):
     pnl = _compute_pnl(position['side'], float(position['price']), float(exit_price), float(position['quantity']))
     if trade_id:
         execute_query(
-            "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
+            "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s, closed_at = NOW() WHERE trade_id = %s",
             (exit_price, pnl, trade_id)
         )
     _record_realized_pnl(pnl)
@@ -536,6 +539,7 @@ def _enter_position(symbol, action, trade_id, max_leverage=None):
     if not details:
         logger.error(f"❌ [Order] Failed to place {action} order for {symbol}")
         return None
+    details['strategy'] = STRATEGY
     current_positions[symbol] = {
         'side': 'long' if action == 'buy' else 'short',
         'quantity': details['quantity'],

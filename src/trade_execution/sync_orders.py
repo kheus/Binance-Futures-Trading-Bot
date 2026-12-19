@@ -68,7 +68,7 @@ def sync_binance_trades_with_postgres(client: UMFutures, symbols, ts_manager: Tr
                     else:
                         pnl = (float(entry_price) - exit_price) * qty
                     execute_query(
-                        "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
+                        "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s, closed_at = NOW() WHERE trade_id = %s",
                         params=(exit_price, pnl, trade_id)
                     )
                     # Supprimer le trailing stop s'il existe

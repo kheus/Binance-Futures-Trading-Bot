@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trading Bot — Tableau de bord</title>
+<link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+<div class="viz-root">
+  <header class="top">
+    <div class="brand">
+      <h1>Trading Bot</h1>
+      <span id="network" class="badge">…</span>
+      <span id="strategy" class="badge subtle">…</span>
+      <span id="database" class="badge subtle">…</span>
+    </div>
+    <div class="top-right">
+      <span id="updated" class="muted">Chargement…</span>
+      <button id="theme" class="btn" type="button" aria-label="Changer de thème">Thème clair</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <section class="kpis" id="kpis" aria-label="Chiffres clés"></section>
+
+  <section class="health" id="health" aria-label="État du système"></section>
+
+  <section class="symbols" id="symbols" aria-label="Stratégie par paire"></section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Positions ouvertes</h2>
+      <span class="muted">Données Binance en direct · stop = ordre de protection posé sur la bourse</span>
+    </div>
+    <div id="positions"></div>
+  </section>
+
+  <div class="filters" role="tablist" aria-label="Filtre de stratégie">
+    <span class="muted">Résultats :</span>
+    <button class="tab active" data-filter="current" role="tab" aria-selected="true">Stratégie active</button>
+    <button class="tab" data-filter="all" role="tab" aria-selected="false">Tous les trades</button>
+  </div>
+
+  <section class="grid-2">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Résultat réalisé cumulé</h2>
+        <span class="muted" id="equity-sub"></span>
+      </div>
+      <div class="chart-wrap" id="equity-wrap">
+        <canvas id="equity" height="240" role="img" aria-label="Courbe du résultat réalisé cumulé"></canvas>
+        <div class="tooltip" id="equity-tip" hidden></div>
+        <div class="empty" id="equity-empty" hidden></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Statistiques</h2><span class="muted">trades fermés</span></div>
+      <dl class="stats" id="stats"></dl>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Historique des trades</h2>
+      <span class="muted" id="trades-sub"></span>
+    </div>
+    <div class="table-scroll" id="trades"></div>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel">
+      <div class="panel-head"><h2>Activité du bot</h2><span class="muted">depuis le journal</span></div>
+      <ul class="feed" id="events"></ul>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Alertes et erreurs</h2><span class="muted">avertissements récents</span></div>
+      <ul class="feed" id="problems"></ul>
+    </div>
+  </section>
+
+  <footer class="muted">
+    Lecture seule : ce tableau de bord ne passe ni n'annule aucun ordre. Les performances passées ne garantissent pas les résultats futurs.
+  </footer>
+</div>
+<script src="/static/dashboard.js"></script>
+</body>
+</html>
