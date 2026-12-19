@@ -20,6 +20,8 @@ with open("config/kafka_config_local.yaml", "r", encoding="utf-8-sig") as f:
 
 SYMBOLS = config["binance"]["symbols"]
 TIMEFRAME = config["binance"]["timeframe"]
+# Same network as the bot's orders: testnet prices differ from live prices.
+WS_STREAM_HOST = "wss://fstream.binancefuture.com" if "testnet" in config["binance"].get("base_url", "") else "wss://fstream.binance.com"
 KAFKA_BOOTSTRAP = kafka_config["kafka"]["bootstrap_servers"]
 
 # Kafka producer
@@ -109,7 +111,7 @@ def on_open(ws, symbol):
     logger.info(f"[WebSocket] Started for {symbol}")
 
 def start_websocket_for_symbol(symbol):
-    socket = f"wss://fstream.binance.com/ws/{symbol.lower()}@kline_{TIMEFRAME}"
+    socket = f"{WS_STREAM_HOST}/ws/{symbol.lower()}@kline_{TIMEFRAME}"
     logger.info(f"[WebSocket] Connecting to {socket}")
     while True:
         try:

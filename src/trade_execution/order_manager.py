@@ -2,12 +2,15 @@ import time
 import logging
 
 from binance.um_futures import UMFutures
-from binance.exceptions import BinanceAPIException
+# UMFutures (binance-futures-connector) raises binance.error.ClientError/ServerError, not
+# python-binance's BinanceAPIException - catching only the latter caught nothing at all.
+from binance.error import Error as BinanceAPIException
 
 from src.monitoring.alerting import send_telegram_alert
 from src.monitoring.metrics import get_current_atr, get_current_adx
 from src.trade_execution.ultra_aggressive_trailing import (
-    TrailingStopManager, format_price, format_quantity, get_exchange_precision
+    TrailingStopManager, format_price, format_quantity, get_exchange_precision,
+    place_conditional_order, cancel_bot_conditional_orders
 )
 from src.trade_execution.market_crash_protector import MarketCrashProtector
 from src.trade_execution.position_sizing import calculate_risk_based_quantity
@@ -34,9 +37,10 @@ crash_protector = MarketCrashProtector()
 ts_manager = None
 
 
-def init_trailing_stop_manager(client):
+def init_trailing_stop_manager(client, stop_policy=None, take_profit_pct=0.08, auto_trail=True):
     global ts_manager
-    ts_manager = TrailingStopManager(client)
+    ts_manager = TrailingStopManager(client, stop_policy=stop_policy,
+                                     take_profit_pct=take_profit_pct, auto_trail=auto_trail)
     conn = None
     try:
         conn = get_db_connection()
@@ -48,14 +52,33 @@ def init_trailing_stop_manager(client):
         """
         cursor.execute(query)
         trades = cursor.fetchall()
+        restored = set()
         for trade in trades:
             trade_id, symbol, side, quantity, entry_price, stop_loss = trade
-            position_type = 'long' if side.upper() == 'BUY' else 'short'
+            if symbol in restored:
+                logger.warning(f"[TrailingStopManager] Several open DB trades for {symbol}, only one is restored (trade_id={trade_id} skipped)")
+                continue
+            # Only protect what is really open on the exchange: stale "OPEN" rows (closed
+            # while the bot was down, or from another network) used to get a fresh stop placed
+            # for a position that doesn't exist. sync_binance_trades_with_postgres closes them.
+            positions = client.get_position_risk(symbol=symbol)
+            live = next((p for p in positions if p['symbol'] == symbol and float(p['positionAmt']) != 0), None)
+            if not live:
+                logger.info(f"[TrailingStopManager] No live position for {symbol} (trade_id={trade_id}), not restoring a stop")
+                continue
+            amt = float(live['positionAmt'])
+            position_type = 'long' if amt > 0 else 'short'
+            # Each restart used to add one more stop next to the previous run's: remove the
+            # bot's own leftovers first so exactly one protective stop exists.
+            leftovers = cancel_bot_conditional_orders(client, symbol)
+            if leftovers:
+                logger.info(f"[TrailingStopManager] Cancelled {leftovers} leftover bot stop(s) for {symbol}")
+            restored.add(symbol)
             ts_id = ts_manager.initialize_trailing_stop(
                 symbol=symbol,
-                entry_price=float(entry_price),
+                entry_price=float(live.get('entryPrice') or entry_price),
                 position_type=position_type,
-                quantity=float(quantity),
+                quantity=abs(amt),
                 atr=get_current_atr(client, symbol),
                 adx=get_current_adx(client, symbol),
                 trade_id=str(trade_id)
@@ -63,7 +86,10 @@ def init_trailing_stop_manager(client):
             if ts_id:
                 logger.info(f"[TrailingStopManager] Restored trailing stop for {symbol}, trade_id={trade_id}, stop_loss={stop_loss}")
             else:
-                logger.error(f"[TrailingStopManager] Failed to restore trailing stop for {symbol}, trade_id={trade_id}")
+                # Same rule as for a fresh entry: never leave a live position without a stop
+                # (e.g. the strategy's stop level was already crossed while the bot was down).
+                logger.error(f"[TrailingStopManager] Failed to restore trailing stop for {symbol}, trade_id={trade_id} - flattening")
+                close_position_market(client, symbol)
     except Exception as e:
         logger.error(f"[TrailingStopManager] Error restoring trailing stops: {e}")
     finally:
@@ -161,7 +187,7 @@ def _get_fill_price(client, symbol, order, fallback_price, max_checks=3, sleep_s
     order_id = order.get('orderId')
     for _ in range(max_checks):
         try:
-            status = client.get_order(symbol=symbol, orderId=order_id)
+            status = client.query_order(symbol=symbol, orderId=order_id)
             avg_price = float(status.get('avgPrice') or 0)
             if avg_price > 0:
                 return avg_price
@@ -199,15 +225,14 @@ def place_scaled_take_profits(client, symbol, entry_price, position_type, quanti
             if partial_qty <= 0:
                 continue
 
-            client.new_order(
-                symbol=symbol,
+            # Conditional orders must go through the Algo API (see ultra_aggressive_trailing).
+            place_conditional_order(
+                client, symbol,
                 side="SELL" if position_type == "long" else "BUY",
-                type="TAKE_PROFIT_MARKET",
-                stopPrice=str(tp_price),
-                quantity=str(partial_qty),
-                priceProtect=True,
-                reduceOnly=True,
-                newClientOrderId=f"tp_{symbol}_{trade_id}_{int(time.time())}"
+                order_type="TAKE_PROFIT_MARKET",
+                quantity=partial_qty,
+                trigger_price=tp_price,
+                client_algo_id=f"tp_{trade_id}_{int(time.time())}"[:36]
             )
 
             logger.info(f"[{symbol}] ✅ Scaled TP placed at {tp_price} for {partial_qty}, trade_id: {trade_id}")
@@ -246,7 +271,7 @@ class EnhancedOrderManager:
             return False
 
     def place_enhanced_order(self, action, symbol, capital, leverage, trade_id,
-                              risk_per_trade=DEFAULT_RISK_PER_TRADE):
+                              risk_per_trade=DEFAULT_RISK_PER_TRADE, max_leverage=None):
         global ts_manager
         try:
             if crash_protector.is_in_cooldown(symbol):
@@ -264,15 +289,25 @@ class EnhancedOrderManager:
             rules = get_exchange_precision(self.client, symbol)
             logger.info(f"[EnhancedOrderManager] Precision rules for {symbol}: {rules}")
 
-            # STOP_PCT matches UltraAgressiveTrailingStop's own fixed initial stop distance -
-            # sizing must target the stop that will actually be placed.
-            stop_distance = price * STOP_PCT
+            if ts_manager is None:
+                ts_manager = init_trailing_stop_manager(self.client)
+            position_type = 'long' if action == 'buy' else 'short'
+            # Sizing must target the stop that will actually be placed: the strategy's stop
+            # if one is configured, else UltraAgressiveTrailingStop's fixed STOP_PCT.
+            if ts_manager.stop_policy:
+                stop_price = ts_manager.stop_price_for(symbol, position_type, price)
+                if not stop_price:
+                    logger.error(f"[EnhancedOrderManager] No stop price for {symbol}, skipping entry")
+                    return None
+                stop_distance = abs(price - stop_price)
+            else:
+                stop_distance = price * STOP_PCT
             quantity = calculate_risk_based_quantity(
                 capital=capital,
                 price=price,
                 stop_distance=stop_distance,
                 risk_per_trade=risk_per_trade,
-                leverage=leverage,
+                leverage=min(leverage, max_leverage) if max_leverage else leverage,
                 qty_precision=rules['qty_precision'],
                 min_qty=rules['min_qty']
             )
@@ -316,9 +351,6 @@ class EnhancedOrderManager:
 
             # Atomic protective stop: a filled entry with no attached stop is never left
             # open - if the stop can't be placed, the position is flattened immediately.
-            if ts_manager is None:
-                ts_manager = init_trailing_stop_manager(self.client)
-            position_type = 'long' if action == 'buy' else 'short'
             stop_id = ts_manager.initialize_trailing_stop(
                 symbol=symbol,
                 entry_price=avg_price,
@@ -360,11 +392,17 @@ class EnhancedOrderManager:
                         api_position_side = 'long' if qty > 0 else 'short'
                         has_position = True
                         position_qty = abs(qty)
+                        previous = current_positions.get(symbol) or {}
+                        trade_id = previous.get('trade_id')
+                        # After a restart the position is only known through the restored
+                        # stop: without its trade_id the close could never be booked in the DB.
+                        if not trade_id and ts_manager is not None and ts_manager.has_trailing_stop(symbol):
+                            trade_id = ts_manager.stops[symbol].trade_id
                         current_positions[symbol] = {
                             'side': api_position_side,
                             'quantity': position_qty,
                             'price': float(pos['entryPrice']),
-                            'trade_id': current_positions[symbol]['trade_id'] if current_positions.get(symbol) and 'trade_id' in current_positions[symbol] else None
+                            'trade_id': trade_id
                         }
                         logger.debug(f"[Position Check] Updated current_positions for {symbol}: {current_positions[symbol]}")
                         break

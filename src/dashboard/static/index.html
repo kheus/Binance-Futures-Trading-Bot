@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trading Bot — Dashboard</title>
+<link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+<div class="viz-root">
+  <header class="top">
+    <div class="brand">
+      <h1>Trading Bot</h1>
+      <span id="network" class="badge">…</span>
+      <span id="strategy" class="badge subtle">…</span>
+      <span id="database" class="badge subtle">…</span>
+    </div>
+    <div class="top-right">
+      <span id="updated" class="muted">Loading…</span>
+      <button id="theme" class="btn" type="button" aria-label="Switch theme">Light theme</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <section class="kpis" id="kpis" aria-label="Key figures"></section>
+
+  <section class="health" id="health" aria-label="System health"></section>
+
+  <section class="symbols" id="symbols" aria-label="Strategy by symbol"></section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Open positions</h2>
+      <span class="muted">Live Binance data · stop = protective order resting on the exchange</span>
+    </div>
+    <div id="positions"></div>
+  </section>
+
+  <div class="filters" role="tablist" aria-label="Strategy filter">
+    <span class="muted">Results:</span>
+    <button class="tab active" data-filter="current" role="tab" aria-selected="true">Active strategy</button>
+    <button class="tab" data-filter="all" role="tab" aria-selected="false">All trades</button>
+  </div>
+
+  <section class="grid-2">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Cumulative realized PnL</h2>
+        <span class="muted" id="equity-sub"></span>
+      </div>
+      <div class="chart-wrap" id="equity-wrap">
+        <canvas id="equity" height="240" role="img" aria-label="Cumulative realized PnL curve"></canvas>
+        <div class="tooltip" id="equity-tip" hidden></div>
+        <div class="empty" id="equity-empty" hidden></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Statistics</h2><span class="muted">closed trades</span></div>
+      <dl class="stats" id="stats"></dl>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Trade history</h2>
+      <span class="muted" id="trades-sub"></span>
+    </div>
+    <div class="table-scroll" id="trades"></div>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel">
+      <div class="panel-head"><h2>Bot activity</h2><span class="muted">from the log</span></div>
+      <ul class="feed" id="events"></ul>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h2>Alerts and errors</h2><span class="muted">recent warnings</span></div>
+      <ul class="feed" id="problems"></ul>
+    </div>
+  </section>
+
+  <footer class="muted">
+    Read-only: this dashboard never places or cancels an order. Past performance does not guarantee future results.
+  </footer>
+</div>
+<script src="/static/dashboard.js"></script>
+</body>
+</html>

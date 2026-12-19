@@ -461,7 +461,10 @@ def check_signal(df, model, current_position, last_order_details, symbol, last_a
 
     api_key = config["binance"]["api_key"]
     api_secret = config["binance"]["api_secret"]
-    available_margin = get_available_margin(api_key, api_secret)
+    # get_available_margin() uses python-binance's Client, which always talks to the LIVE API
+    # (and makes an extra signed call on every candle). This quantity is informational only -
+    # real sizing is done by order_manager.place_enhanced_order - so use the configured capital.
+    available_margin = float(config["binance"].get("capital", 0.0))
     leverage = config["binance"].get("leverage", 30)
 
     # Position sizing avec Kelly Criterion

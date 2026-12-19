@@ -7,7 +7,9 @@ from src.monitoring.metrics import get_current_atr, get_current_adx
 from src.trade_execution.ultra_aggressive_trailing import TrailingStopManager
 from src.database.db_handler import insert_or_update_order, update_trade_on_close, insert_trade, execute_query
 from src.trade_execution.order_manager import EnhancedOrderManager
-from binance.exceptions import BinanceAPIException
+# UMFutures (binance-futures-connector) raises binance.error.ClientError/ServerError, not
+# python-binance's BinanceAPIException - catching only the latter caught nothing at all.
+from binance.error import Error as BinanceAPIException
 
 logger = logging.getLogger(__name__)
 _processed_orders = set()
@@ -41,6 +43,13 @@ def sync_binance_trades_with_postgres(client: UMFutures, symbols, ts_manager: Tr
                 active_positions = {}
                 continue
             
+            # The position endpoint can lag a fresh fill by ~1s: before declaring DB-open trades
+            # closed (which also cancels their stop), confirm "no position" with a second read.
+            if open_trades and symbol not in active_positions:
+                time.sleep(3)
+                positions = client.get_position_risk(symbol=symbol) or []
+                active_positions = {pos['symbol']: pos for pos in positions if float(pos['positionAmt']) != 0}
+
             # Vérifier si les trades ouverts dans la base de données existent toujours sur Binance
             for trade in open_trades:
                 trade_id, trade_symbol, side, qty, entry_price = trade
@@ -54,12 +63,12 @@ def sync_binance_trades_with_postgres(client: UMFutures, symbols, ts_manager: Tr
                         logger.error(f"[sync_orders] Failed to fetch ticker for {trade_symbol}: {e}")
                         exit_price = float(entry_price)  # Fallback to entry price
                     qty = float(qty)
-                    if side.lower() == 'buy':
+                    if str(side).lower() in ('buy', 'long'):
                         pnl = (exit_price - float(entry_price)) * qty
                     else:
                         pnl = (float(entry_price) - exit_price) * qty
                     execute_query(
-                        "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
+                        "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s, closed_at = NOW() WHERE trade_id = %s",
                         params=(exit_price, pnl, trade_id)
                     )
                     # Supprimer le trailing stop s'il existe
