@@ -21,6 +21,8 @@ from src.monitoring.metrics import record_trade_metric
 from src.monitoring.alerting import send_telegram_alert
 from src.performance.tracker import performance_tracker_loop, evaluate_signals
 from src.processing_core.indicators import calculate_indicators
+from src.trade_execution.trend_breakout import TrendParams, TrendRunner, entry_signal, trailed_stop
+from src.trade_execution.ultra_aggressive_trailing import format_price
 import sys
 import os
 import time
@@ -121,6 +123,16 @@ MAX_CONCURRENT_TRADES = binance_config.get("max_concurrent_trades", 1)  # Limite
 MAX_DRAWDOWN = binance_config.get("max_drawdown_pct", 0.05) * CAPITAL  # halt new entries past this loss
 RISK_PER_TRADE = binance_config.get("risk_per_trade", 0.01)  # fraction of capital risked per trade
 
+# Strategy selection. "trend_breakout" (default) = 4h EMA200 regime + Donchian breakout with
+# ATR stops (src/trade_execution/trend_breakout.py). "lstm" = the legacy LSTM/indicator
+# signal path, kept for comparison only: a walk-forward replay showed it loses money.
+strategy_config = config.get("strategy") or {}
+STRATEGY = strategy_config.get("name", "trend_breakout")
+TREND_MODE = STRATEGY == "trend_breakout"
+TREND_PARAMS = TrendParams.from_config(strategy_config) if TREND_MODE else None
+TREND_POLL_SECONDS = 30
+TREND_MAX_ENTRY_DELAY_MS = 15 * 60 * 1000  # never enter on a bar that closed longer ago
+
 # Shared risk state, updated whenever a position closes (see _record_realized_pnl below).
 # Once cumulative realized losses exceed MAX_DRAWDOWN, new entries are blocked until restart.
 risk_state = {"cumulative_pnl": 0.0, "trading_halted": False}
@@ -152,7 +164,20 @@ except Exception as e:
 # Tables must exist before the restore/sync below reads them (on a fresh database these ran
 # before main() created the schema and failed).
 create_tables()
-ts_manager = init_trailing_stop_manager(client)
+if TREND_MODE:
+    trend_runner = TrendRunner(client, TREND_PARAMS)
+    # The strategy owns the stop: ATR-based level, no fixed take-profit, trailed once per
+    # closed bar by trend_strategy_loop (not by the 5% / ATR-5m built-in trailing).
+    ts_manager = init_trailing_stop_manager(client, stop_policy=trend_runner.stop_policy,
+                                            take_profit_pct=None, auto_trail=False)
+    # The restore above may have cached bars; clear them so trend_strategy_loop evaluates
+    # (and logs) every symbol on its first pass.
+    trend_runner.last_row.clear()
+    logger.info(f"[Strategy] trend_breakout {TREND_PARAMS}")
+else:
+    trend_runner = None
+    ts_manager = init_trailing_stop_manager(client)
+    logger.warning("[Strategy] Legacy LSTM strategy selected")
 order_manager = EnhancedOrderManager(client, SYMBOLS)
 
 # Synchronisation initiale des trades
@@ -451,6 +476,8 @@ async def trailing_stop_updater():
                         logger.warning(f"[Trailing Stop] No trade_id in current_positions for {symbol}, skipping update")
                         continue
                     trade_id = str(trade_id).replace('trade_', '')  # Normalize trade_id
+                    if TREND_MODE:
+                        continue  # stops are trailed by trend_strategy_loop
                     if ts_manager.has_trailing_stop(symbol, trade_id):
                         current_price = order_manager.get_current_price(symbol)
                         if current_price:
@@ -480,6 +507,97 @@ async def trailing_stop_updater():
             logger.error(f"❌ [Trailing Stop] Error in trailing stop updater: {e}")
             send_telegram_alert(f"Error in trailing stop updater: {str(e)}")
             await asyncio.sleep(TRAILING_UPDATE_INTERVAL)
+
+def _enter_position(symbol, action, trade_id, max_leverage=None):
+    """Risk-checked market entry with an attached protective stop. Returns the order details
+    (also tracked in current_positions and the DB) or None when skipped or failed."""
+    if risk_state["trading_halted"]:
+        logger.warning(f"[RiskGuard] Trading halted (max drawdown breached), skipping {action} signal for {symbol}")
+        return None
+    # One position per symbol: a buy signal while already long used to open a SECOND entry,
+    # doubling exposure while the stop only covered the new half. Check the exchange too, in
+    # case the local state was cleared.
+    if current_positions.get(symbol) or _exchange_has_position(symbol):
+        logger.info(f"[RiskGuard] Position already open on {symbol}, skipping {action} signal (no pyramiding/flip)")
+        return None
+    open_trade_count = sum(1 for p in current_positions.values() if p)
+    if open_trade_count >= MAX_CONCURRENT_TRADES:
+        logger.info(f"[RiskGuard] Max concurrent trades ({MAX_CONCURRENT_TRADES}) reached, skipping {action} signal for {symbol}")
+        return None
+    # place_enhanced_order sizes the trade from risk_per_trade and the stop that will really be
+    # placed, and atomically attaches that stop (or flattens on failure).
+    details = order_manager.place_enhanced_order(
+        action, symbol, CAPITAL, LEVERAGE, trade_id=str(trade_id),
+        risk_per_trade=RISK_PER_TRADE, max_leverage=max_leverage
+    )
+    if not details:
+        logger.error(f"❌ [Order] Failed to place {action} order for {symbol}")
+        return None
+    current_positions[symbol] = {
+        'side': 'long' if action == 'buy' else 'short',
+        'quantity': details['quantity'],
+        'price': details['price'],
+        'trade_id': details['trade_id']
+    }
+    try:
+        insert_trade(details)
+        logger.info(f"[Main] Trade inserted for {symbol}: {details['order_id']}")
+    except Exception as e:
+        logger.error(f"❌ [Main] Failed to insert trade for {symbol}: {e}")
+        send_telegram_alert(f"Failed to insert trade for {symbol}: {str(e)}")
+    record_trade_metric(details)
+    send_telegram_alert(
+        f"Trade executed: {action.upper()} {symbol} at {details['price']}, "
+        f"qty {details['quantity']}, stop {details['stop_loss']} 💰"
+    )
+    return details
+
+
+def _trend_step(symbol, now_ms):
+    """One evaluation of the trend strategy for `symbol`, once per newly closed bar:
+    trail the stop of an open position, or look for an entry when flat."""
+    if not trend_runner.due(symbol, now_ms):
+        return
+    previous = trend_runner.last_row.get(symbol)
+    row = trend_runner.refresh(symbol, now_ms)
+    if previous is not None and int(previous["close_time"]) == int(row["close_time"]):
+        return  # exchange has not published the new bar yet
+    close, atr = float(row["close"]), float(row["atr"])
+    logger.info(f"[Trend] {symbol} {TREND_PARAMS.timeframe} bar closed at {close:.2f} | EMA{TREND_PARAMS.ema_len}={row['ema']:.2f} "
+                f"ATR={atr:.2f} high{TREND_PARAMS.donchian}={row['don_hi']:.2f} low{TREND_PARAMS.donchian}={row['don_lo']:.2f}")
+
+    if current_positions.get(symbol):
+        stop = ts_manager.stops.get(symbol)
+        if not stop or not stop.active:
+            logger.warning(f"[Trend] {symbol} position has no active stop to trail")
+            return
+        new_stop = format_price(client, symbol, trailed_stop(stop.position_type, stop.stop_loss_price, close, atr, TREND_PARAMS))
+        if new_stop != stop.stop_loss_price:
+            if ts_manager.move_stop(symbol, new_stop):
+                execute_query("UPDATE trades SET stop_loss = %s WHERE trade_id = %s", (new_stop, stop.trade_id))
+                logger.info(f"[Trend] {symbol} stop trailed to {new_stop}")
+        return
+
+    action = entry_signal(row)
+    if not action:
+        return
+    if now_ms - int(row["close_time"]) > TREND_MAX_ENTRY_DELAY_MS:
+        logger.info(f"[Trend] {symbol} {action} signal on a bar that closed too long ago - not chasing it")
+        return
+    logger.info(f"[Trend] {symbol} breakout signal: {action.upper()}")
+    _enter_position(symbol, action, trade_id=int(row["close_time"]), max_leverage=TREND_PARAMS.max_leverage)
+
+
+async def trend_strategy_loop():
+    while True:
+        now_ms = int(time.time() * 1000)
+        for symbol in SYMBOLS:
+            try:
+                _trend_step(symbol, now_ms)
+            except Exception as e:
+                logger.error(f"❌ [Trend] Evaluation failed for {symbol}: {e}")
+        await asyncio.sleep(TREND_POLL_SECONDS)
+
 
 async def fetch_price_data_fallback():
     while True:
@@ -593,6 +711,8 @@ async def main():
         else:
             logger.error(f"[Main] Failed to calculate indicators for {symbol}, DataFrame: {dataframes[symbol].columns.tolist() if dataframes[symbol] is not None else 'None'}")
 
+        if TREND_MODE:
+            continue  # no model needed
         logger.info(f"[Main] Training or loading LSTM model for {symbol} 🤖")
         models[symbol], scalers[symbol] = train_or_load_model(dataframes[symbol], symbol)
         if models[symbol] is None or scalers[symbol] is None:
@@ -669,6 +789,8 @@ async def main():
                     logger.info("[Main Loop] Running, awaiting data ⏳")
                     last_log_time = current_time
                 for symbol in SYMBOLS:
+                    if TREND_MODE:
+                        break
                     if current_time - last_model_updates[symbol] >= MODEL_UPDATE_INTERVAL and len(dataframes[symbol]) >= 101:
                         logger.info(f"[Main] Updating LSTM model for {symbol} with new data 🤖")
                         models[symbol], scalers[symbol] = train_or_load_model(dataframes[symbol], symbol)
@@ -725,7 +847,7 @@ async def main():
                     dataframes[symbol] = calculate_indicators(dataframes[symbol], symbol)
                     last_metrics_update[symbol] = current_time
 
-                if len(dataframes[symbol]) >= 101:
+                if not TREND_MODE and len(dataframes[symbol]) >= 101:
                     logger.debug(f"[main_bot] Calling check_signal for {symbol} with dataframe length {len(dataframes[symbol])}")
                     logger.debug(f"[main_bot] Current positions before signal: {current_positions[symbol]}")
                     action, new_position, confidence, confidence_factors = check_signal(
@@ -746,53 +868,9 @@ async def main():
 
                     if action in ["buy", "sell"]:
                         try:
-                            price = float(candle_df["close"].iloc[-1])
-                            if risk_state["trading_halted"]:
-                                logger.warning(f"[RiskGuard] Trading halted (max drawdown breached), skipping {action} signal for {symbol}")
-                                continue
-                            # One position per symbol: a buy signal while already long used to
-                            # open a SECOND entry (the repeated-action filter is reset by any
-                            # "hold" in between), doubling exposure while the stop - replaced by
-                            # the new entry's - only covered the new half. Check the exchange
-                            # too, in case the local state was cleared.
-                            if current_positions.get(symbol) or _exchange_has_position(symbol):
-                                logger.info(f"[RiskGuard] Position already open on {symbol}, skipping {action} signal (no pyramiding/flip)")
-                                continue
-                            open_trade_count = sum(1 for p in current_positions.values() if p)
-                            if open_trade_count >= MAX_CONCURRENT_TRADES:
-                                logger.info(f"[RiskGuard] Max concurrent trades ({MAX_CONCURRENT_TRADES}) reached, skipping {action} signal for {symbol}")
-                                continue
-                            # place_enhanced_order sizes the trade from risk_per_trade and
-                            # atomically attaches a protective stop (or flattens on failure) -
-                            # there is no separate trailing-stop step needed here.
-                            order_details[symbol] = order_manager.place_enhanced_order(
-                                action, symbol, CAPITAL, LEVERAGE, trade_id=str(timestamp),
-                                risk_per_trade=RISK_PER_TRADE
-                            )
+                            order_details[symbol] = _enter_position(symbol, action, trade_id=timestamp)
                             if order_details[symbol]:
-                                logger.debug(f"[main_bot] New position from signal: {new_position}")
-                                logger.debug(f"[main_bot] Order details: {order_details[symbol]}")
-                                current_positions[symbol] = {
-                                    'side': 'long' if action == 'buy' else 'short',
-                                    'quantity': order_details[symbol]['quantity'],
-                                    'price': order_details[symbol]['price'],
-                                    'trade_id': order_details[symbol]['trade_id']
-                                }
-                                logger.debug(f"[main_bot] Updated current_positions[{symbol}] = {current_positions[symbol]}")
-                                try:
-                                    insert_trade(order_details[symbol])
-                                    logger.info(f"[Main] Trade inserted for {symbol}: {order_details[symbol]['order_id']}")
-                                except Exception as e:
-                                    logger.error(f"❌ [Main] Failed to insert trade for {symbol}: {e}")
-                                    send_telegram_alert(f"Failed to insert trade for {symbol}: {str(e)}")
                                 last_order_details[symbol] = order_details[symbol]
-                                record_trade_metric(order_details[symbol])
-                                send_telegram_alert(
-                                    f"Trade executed: {action.upper()} {symbol} at {order_details[symbol]['price']}, "
-                                    f"qty {order_details[symbol]['quantity']}, stop {order_details[symbol]['stop_loss']} 💰"
-                                )
-                            else:
-                                logger.error(f"❌ [Order] Failed to place {action} order for {symbol}")
                         except (TypeError, ValueError, IndexError, psycopg2.pool.PoolError) as e:
                             logger.error(f"❌ [Order] Error placing {action} order for {symbol}: {e}")
                             send_telegram_alert(f"Error placing {action} order for {symbol}: {str(e)}")
@@ -942,6 +1020,8 @@ def run_bot():
         # Create and keep references to long-running tasks
         loop.run_until_complete(_create_and_register_task(trailing_stop_updater()))
         loop.run_until_complete(_create_and_register_task(fetch_price_data_fallback()))
+        if TREND_MODE:
+            loop.run_until_complete(_create_and_register_task(trend_strategy_loop()))
         # Run main; main itself is an endless loop until cancelled
         loop.run_until_complete(main())
     except KeyboardInterrupt:

@@ -133,12 +133,17 @@ def get_spread(client, symbol):
         return 0.0001
 
 class UltraAgressiveTrailingStop:
-    def __init__(self, client, symbol, fixed_sl_pct=0.05, take_profit_pct=0.08, trail_multiplier=1.5):
+    def __init__(self, client, symbol, fixed_sl_pct=0.05, take_profit_pct=0.08, trail_multiplier=1.5,
+                 initial_stop_price=None, auto_trail=True):
         self.client = client
         self.symbol = symbol
         self.fixed_sl_pct = fixed_sl_pct       # Stop loss fixe initial (ex: 0.05 = 5%)
-        self.take_profit_pct = take_profit_pct # Take Profit fixe (ex: 0.08 = 8%)
+        self.take_profit_pct = take_profit_pct # Take Profit fixe (ex: 0.08 = 8%); None = no TP
         self.trail_multiplier = trail_multiplier
+        # A strategy can supply its own stop level (e.g. ATR-based) and drive the trailing
+        # itself through move_stop(); auto_trail=False then disables the built-in trailing.
+        self.initial_stop_price = initial_stop_price
+        self.auto_trail = auto_trail
         self.min_profit_activate = 0.0
         self.profit_lock_margin = 0.0
 
@@ -191,6 +196,8 @@ class UltraAgressiveTrailingStop:
             return False
 
     def _initial_stop(self, entry_price, side):
+        if self.initial_stop_price:
+            return format_price(self.client, self.symbol, self.initial_stop_price)
         # For long: stop below entry; for short: stop above entry -> protects against adverse move
         if side == "long":
             return format_price(self.client, self.symbol, entry_price * (1 - self.fixed_sl_pct))
@@ -198,6 +205,8 @@ class UltraAgressiveTrailingStop:
             return format_price(self.client, self.symbol, entry_price * (1 + self.fixed_sl_pct))
 
     def _check_take_profit(self, current_price):
+        if not self.take_profit_pct:
+            return False
         if self.position_type == "long":
             return current_price >= self.entry_price * (1 + self.take_profit_pct)
         else:
@@ -274,6 +283,9 @@ class UltraAgressiveTrailingStop:
                 send_telegram_alert(f"🚨 Take-profit close failed for {self.symbol} - stop kept, check the position manually")
             return
 
+        if not self.auto_trail:
+            return  # the strategy moves the stop itself (move_stop)
+
         # compute profit percentage relative to entry
         profit_pct = (
             (current_price - self.entry_price) / self.entry_price if self.position_type == "long"
@@ -333,7 +345,13 @@ class UltraAgressiveTrailingStop:
         if not should_update:
             logger.debug(f"[{self.symbol}] No meaningful stop change (old={self.stop_loss_price}, new={new_stop})")
             return
+        self.move_stop(new_stop)
 
+    def move_stop(self, new_stop):
+        """Replace the protective stop by one at `new_stop`. Returns True if moved."""
+        if not self.active or not self.trailing_stop_order_id:
+            return False
+        new_stop = format_price(self.client, self.symbol, new_stop)
         # Replace the stop without ever leaving the position unprotected: place the new stop
         # FIRST, and only cancel the old one once the new one is confirmed. Both are
         # reduce-only, so briefly having two cannot open or flip a position. If placing the
@@ -350,10 +368,10 @@ class UltraAgressiveTrailingStop:
             )
         except BinanceAPIException as e:
             logger.error(f"[{self.symbol}] ❌ Binance API failed placing new trailing stop (old stop {old_order_id} kept): {e}")
-            return
+            return False
         except Exception as e:
             logger.exception(f"[{self.symbol}] ❌ Unexpected error placing new trailing stop (old stop {old_order_id} kept): {e}")
-            return
+            return False
 
         self.trailing_stop_order_id = new_order_id
         self.stop_loss_price = new_stop
@@ -365,6 +383,7 @@ class UltraAgressiveTrailingStop:
                 logger.debug(f"[{self.symbol}] Warning cancelling old stop {old_order_id}: {e}")
         logger.info(f"[{self.symbol}] ✅ Trailing stop updated to {new_stop}, trade_id: {self.trade_id}")
         send_telegram_alert(f"Trailing stop updated for {self.symbol} to {new_stop}, trade_id: {self.trade_id}")
+        return True
 
     def close_position(self, close_price=None):
         """Cancel the protective stop and deactivate this tracker.
@@ -403,10 +422,26 @@ class UltraAgressiveTrailingStop:
                 logger.exception(f"[{self.symbol}] Error updating DB on close: {e}")
 
 class TrailingStopManager:
-    def __init__(self, client):
+    def __init__(self, client, stop_policy=None, take_profit_pct=0.08, auto_trail=True):
         self.client = client
         # simple map symbol -> UltraAgressiveTrailingStop (one active trade per symbol)
         self.stops = {}
+        # stop_policy(symbol, position_type, entry_price) -> stop price, or None for the
+        # default fixed-% stop. Every path that protects a position (entry, restart restore,
+        # adoption of an external fill) goes through initialize_trailing_stop, so they all
+        # get the same stop.
+        self.stop_policy = stop_policy
+        self.take_profit_pct = take_profit_pct
+        self.auto_trail = auto_trail
+
+    def stop_price_for(self, symbol, position_type, entry_price):
+        if not self.stop_policy:
+            return None
+        try:
+            return self.stop_policy(symbol, position_type, float(entry_price))
+        except Exception as e:
+            logger.error(f"[{symbol}] Stop policy failed: {e}")
+            return None
 
     def has_trailing_stop(self, symbol, trade_id=None):
         if symbol not in self.stops:
@@ -428,7 +463,14 @@ class TrailingStopManager:
                 cancel_conditional_order(self.client, symbol, existing.trailing_stop_order_id)
             except Exception as e:
                 logger.debug(f"[{symbol}] Could not cancel previous stop {existing.trailing_stop_order_id}: {e}")
-        self.stops[symbol] = UltraAgressiveTrailingStop(self.client, symbol)
+        stop_price = self.stop_price_for(symbol, position_type, entry_price)
+        if self.stop_policy and not stop_price:
+            # Never fall back silently to a different stop than the strategy sized for.
+            logger.error(f"[{symbol}] Stop policy gave no stop price - not placing a stop")
+            return None
+        self.stops[symbol] = UltraAgressiveTrailingStop(
+            self.client, symbol, take_profit_pct=self.take_profit_pct,
+            initial_stop_price=stop_price, auto_trail=self.auto_trail)
         return self.stops[symbol].initialize(entry_price, position_type, quantity, atr=atr, adx=adx, trade_id=trade_id, leverage=leverage)
 
     def update_trailing_stop(self, symbol, current_price, atr=None, spread=None, adx=None, trade_id=None):
@@ -439,6 +481,12 @@ class TrailingStopManager:
             except Exception as e:
                 logger.exception(f"[{symbol}] ❌ Error in trailing stop update: {e}")
                 send_telegram_alert(f"Error in trailing stop updater: {e}")
+
+    def move_stop(self, symbol, new_stop):
+        stop = self.stops.get(symbol)
+        if not stop or not stop.active:
+            return False
+        return stop.move_stop(new_stop)
 
     def close_position(self, symbol, trade_id=None):
         if symbol not in self.stops:

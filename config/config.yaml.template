@@ -27,6 +27,19 @@ binance:
   max_concurrent_trades: 1
   max_drawdown_pct: 0.05      # halt new entries after losing this fraction of capital
 
+# Trading strategy. "trend_breakout" = 4h trend following (EMA regime + Donchian breakout,
+# ATR stop trailed at each closed bar, no fixed take-profit). "lstm" = legacy LSTM signals
+# (kept for comparison; a walk-forward replay showed it loses money after fees).
+strategy:
+  name: "trend_breakout"
+  timeframe: "4h"     # bars the strategy decides on (independent of binance.timeframe)
+  ema_len: 200        # regime filter: long above, short below
+  donchian: 20        # breakout of the previous N bars' high / low
+  atr_len: 14
+  stop_atr: 2.5       # initial stop distance, in ATRs
+  trail_atr: 3.0      # trailing stop distance from the close, in ATRs
+  max_leverage: 3.0   # notional cap: max_leverage x capital
+
 # Logging Configuration
 logging:
   level: "INFO"

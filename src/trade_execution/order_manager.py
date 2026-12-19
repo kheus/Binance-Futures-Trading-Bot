@@ -37,9 +37,10 @@ crash_protector = MarketCrashProtector()
 ts_manager = None
 
 
-def init_trailing_stop_manager(client):
+def init_trailing_stop_manager(client, stop_policy=None, take_profit_pct=0.08, auto_trail=True):
     global ts_manager
-    ts_manager = TrailingStopManager(client)
+    ts_manager = TrailingStopManager(client, stop_policy=stop_policy,
+                                     take_profit_pct=take_profit_pct, auto_trail=auto_trail)
     conn = None
     try:
         conn = get_db_connection()
@@ -85,7 +86,10 @@ def init_trailing_stop_manager(client):
             if ts_id:
                 logger.info(f"[TrailingStopManager] Restored trailing stop for {symbol}, trade_id={trade_id}, stop_loss={stop_loss}")
             else:
-                logger.error(f"[TrailingStopManager] Failed to restore trailing stop for {symbol}, trade_id={trade_id}")
+                # Same rule as for a fresh entry: never leave a live position without a stop
+                # (e.g. the strategy's stop level was already crossed while the bot was down).
+                logger.error(f"[TrailingStopManager] Failed to restore trailing stop for {symbol}, trade_id={trade_id} - flattening")
+                close_position_market(client, symbol)
     except Exception as e:
         logger.error(f"[TrailingStopManager] Error restoring trailing stops: {e}")
     finally:
@@ -267,7 +271,7 @@ class EnhancedOrderManager:
             return False
 
     def place_enhanced_order(self, action, symbol, capital, leverage, trade_id,
-                              risk_per_trade=DEFAULT_RISK_PER_TRADE):
+                              risk_per_trade=DEFAULT_RISK_PER_TRADE, max_leverage=None):
         global ts_manager
         try:
             if crash_protector.is_in_cooldown(symbol):
@@ -285,15 +289,25 @@ class EnhancedOrderManager:
             rules = get_exchange_precision(self.client, symbol)
             logger.info(f"[EnhancedOrderManager] Precision rules for {symbol}: {rules}")
 
-            # STOP_PCT matches UltraAgressiveTrailingStop's own fixed initial stop distance -
-            # sizing must target the stop that will actually be placed.
-            stop_distance = price * STOP_PCT
+            if ts_manager is None:
+                ts_manager = init_trailing_stop_manager(self.client)
+            position_type = 'long' if action == 'buy' else 'short'
+            # Sizing must target the stop that will actually be placed: the strategy's stop
+            # if one is configured, else UltraAgressiveTrailingStop's fixed STOP_PCT.
+            if ts_manager.stop_policy:
+                stop_price = ts_manager.stop_price_for(symbol, position_type, price)
+                if not stop_price:
+                    logger.error(f"[EnhancedOrderManager] No stop price for {symbol}, skipping entry")
+                    return None
+                stop_distance = abs(price - stop_price)
+            else:
+                stop_distance = price * STOP_PCT
             quantity = calculate_risk_based_quantity(
                 capital=capital,
                 price=price,
                 stop_distance=stop_distance,
                 risk_per_trade=risk_per_trade,
-                leverage=leverage,
+                leverage=min(leverage, max_leverage) if max_leverage else leverage,
                 qty_precision=rules['qty_precision'],
                 min_qty=rules['min_qty']
             )
@@ -337,9 +351,6 @@ class EnhancedOrderManager:
 
             # Atomic protective stop: a filled entry with no attached stop is never left
             # open - if the stop can't be placed, the position is flattened immediately.
-            if ts_manager is None:
-                ts_manager = init_trailing_stop_manager(self.client)
-            position_type = 'long' if action == 'buy' else 'short'
             stop_id = ts_manager.initialize_trailing_stop(
                 symbol=symbol,
                 entry_price=avg_price,
@@ -381,11 +392,17 @@ class EnhancedOrderManager:
                         api_position_side = 'long' if qty > 0 else 'short'
                         has_position = True
                         position_qty = abs(qty)
+                        previous = current_positions.get(symbol) or {}
+                        trade_id = previous.get('trade_id')
+                        # After a restart the position is only known through the restored
+                        # stop: without its trade_id the close could never be booked in the DB.
+                        if not trade_id and ts_manager is not None and ts_manager.has_trailing_stop(symbol):
+                            trade_id = ts_manager.stops[symbol].trade_id
                         current_positions[symbol] = {
                             'side': api_position_side,
                             'quantity': position_qty,
                             'price': float(pos['entryPrice']),
-                            'trade_id': current_positions[symbol]['trade_id'] if current_positions.get(symbol) and 'trade_id' in current_positions[symbol] else None
+                            'trade_id': trade_id
                         }
                         logger.debug(f"[Position Check] Updated current_positions for {symbol}: {current_positions[symbol]}")
                         break
