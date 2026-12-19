@@ -171,7 +171,7 @@ class UltraAgressiveTrailingStop:
             return False, 0.0
         except Exception as e:
             logger.error(f"[{self.symbol}] ❌ Failed to check position: {e}")
-            return False, 0.0
+            return None, 0.0  # unknown: callers must not treat it as flat
 
     def _market_close(self):
         """Reduce-only market close of the live position size. Returns True if the position
@@ -266,6 +266,8 @@ class UltraAgressiveTrailingStop:
             return
 
         has_position, _ = self._check_position()
+        if has_position is None:
+            return  # exchange unreadable: keep the stop as it is
         if not has_position:
             logger.info(f"[{self.symbol}] No active position detected -> closing trailing stop object")
             self.close_position()
@@ -453,7 +455,10 @@ class TrailingStopManager:
             return True
         return stop.trade_id == str(trade_id).replace('trade_', '')
 
-    def initialize_trailing_stop(self, symbol, entry_price, position_type, quantity, atr=None, adx=None, trade_id=None, leverage=None):
+    def initialize_trailing_stop(self, symbol, entry_price, position_type, quantity, atr=None, adx=None, trade_id=None, leverage=None,
+                                 stop_price=None):
+        """stop_price, when given, overrides the policy (used on restart to keep a tighter stop
+        that was already resting on the exchange)."""
         existing = self.stops.get(symbol)
         if existing and existing.active and existing.trailing_stop_order_id:
             # Re-initializing an active tracker used to overwrite its order id, leaking the
@@ -463,7 +468,8 @@ class TrailingStopManager:
                 cancel_conditional_order(self.client, symbol, existing.trailing_stop_order_id)
             except Exception as e:
                 logger.debug(f"[{symbol}] Could not cancel previous stop {existing.trailing_stop_order_id}: {e}")
-        stop_price = self.stop_price_for(symbol, position_type, entry_price)
+        if stop_price is None:
+            stop_price = self.stop_price_for(symbol, position_type, entry_price)
         if self.stop_policy and not stop_price:
             # Never fall back silently to a different stop than the strategy sized for.
             logger.error(f"[{symbol}] Stop policy gave no stop price - not placing a stop")

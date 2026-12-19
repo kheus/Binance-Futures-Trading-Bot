@@ -1,7 +1,7 @@
 # Binance Futures Trading Bot
 
 A trend-following bot for **Binance USDⓈ-M perpetual futures** on **BTCUSDT** and **ETHUSDT**.
-It trades 4-hour breakouts in the direction of the long-term trend, risks a fixed 1% of capital
+It trades 4-hour breakouts in the direction of the long-term trend, risks a fixed 2% of capital
 per trade, and keeps a protective stop on the exchange at all times. A local, read-only web
 dashboard shows everything it does.
 
@@ -45,7 +45,7 @@ the bot never improvises.
 | 3 | **Initial stop** | 2.5 × ATR(14) from the entry price, placed on Binance as a `STOP_MARKET` order. |
 | 4 | **Trailing stop** | At every new candle the stop moves to 3 × ATR from the close, only if that is tighter. It never moves back. |
 | 5 | **Exit** | Only when the stop is hit. There is no fixed take-profit, so big trends can run. |
-| 6 | **Position size** | `quantity = capital × 1% ÷ (distance from entry to stop)`, with the notional capped at 3 × capital. |
+| 6 | **Position size** | `quantity = capital × 2% ÷ (distance from entry to stop)`, with the notional capped at 3 × capital. |
 
 The bot loses a little, often (false breakouts) and wins a lot, rarely (real trends). About one
 trade in three is a winner, and the average win is about three times the average loss.
@@ -53,7 +53,8 @@ trade in three is a winner, and the average win is about three times the average
 ![Example trade](docs/images/example-trade.png)
 
 *A real trade from the simulation: a BTC long from Feb 26 to Mar 5, 2024. Entry 52,883, initial
-stop 51,456, stop raised 48 times, exit 64,583: **+81.59 USDT for 10 USDT risked**.*
+stop 51,456, stop raised 48 times, exit 64,583: **+81.59 USDT for 10 USDT risked** (simulated at 1% risk; at 2%
+both amounts double).*
 
 The strategy code is in [`src/trade_execution/trend_breakout.py`](src/trade_execution/trend_breakout.py).
 The older LSTM signal model is still in the repository for comparison but is not used: on a
@@ -65,10 +66,10 @@ one-year walk-forward replay it was right about half the time and lost money aft
 
 | Safeguard | Behaviour |
 |-----------|-----------|
-| Fixed risk | 1% of capital at the initial stop. At most 2 positions (one per symbol), so at most 2% at risk. |
+| Fixed risk | 2% of capital at the initial stop. At most 2 positions (one per symbol), so at most 4% at risk. |
 | Stop on the exchange | Every position has a stop resting on Binance, so it stays protected if the bot, the PC or the network goes down. |
 | Never unprotected | If the stop cannot be placed after an entry, the position is closed immediately. When trailing, the new stop is placed before the old one is cancelled. |
-| Drawdown guard | After realized losses of 20% of capital since the bot started, no new positions are opened (restart required). |
+| Drawdown guard | After realized losses of 35% of capital since the bot started, no new positions are opened (restart required). |
 | Crash protection | A drop of 5% or more within about 5 minutes closes the position on that symbol and blocks entries for 30 minutes. |
 | No stale signals | A signal on a candle that closed more than 15 minutes ago is ignored. |
 | Restart recovery | On startup the bot finds open positions and their stops on Binance; if it cannot rebuild the protection, it closes the position. |
@@ -80,27 +81,32 @@ one-year walk-forward replay it was right about half the time and lost money aft
 
 A simulation over the real 4h history of BTCUSDT and ETHUSDT, from **Feb 3, 2022 to Dec 19, 2026**,
 using the same calculation code as the live bot. Assumptions:
-- fixed capital of 1,000 USDT and 10 USDT risk per trade, with no compounding;
+- fixed capital of 1,000 USDT, with no compounding, at 1% risk (10 USDT per trade) and at the
+  current setting of 2% (20 USDT per trade);
 - 0.05% fees per side and 0.02% slippage per fill;
 - at most 2 positions open at a time.
 
 Funding fees and fills worse than the stop during price gaps are **not** included.
 
-| Metric | Value |
-|--------|-------|
-| Net result | **+1,251.34 USDT** |
-| Trades | 427 |
-| Win rate | 34.7% |
-| Average win / loss | +22.26 / −7.32 USDT |
-| Profit factor | 1.61 |
-| Max drawdown | −174.87 USDT (17.5% of capital) |
+| Metric | 1% risk | **2% risk (current)** |
+|--------|---------|------------------------|
+| Net result | +1,251 USDT | **+2,503 USDT** |
+| Yearly growth | 18% | **29%** |
+| Trades | 427 | 427 |
+| Win rate | 34.7% | 34.7% |
+| Average win / loss | +22.26 / −7.32 USDT | +44.52 / −14.64 USDT |
+| Profit factor | 1.61 | 1.61 |
+| Worst drop from a peak | −10.5% | −18.2% (about −350 USDT) |
 
 | Year | 2022 | 2023 | 2024 | 2025 | 2026 (to Dec 19) |
 |------|------|------|------|------|------------------|
 | Trades | 80 | 75 | 93 | 87 | 92 |
-| Result (USDT) | +63.81 | +582.45 | +219.03 | +190.42 | +195.63 |
+| Result at 1% (USDT) | +63.81 | +582.45 | +219.03 | +190.42 | +195.63 |
+| Result at 2% (USDT) | +127.62 | +1,164.90 | +438.06 | +380.84 | +391.26 |
 
 ![Backtest equity curve](docs/images/backtest-equity.png)
+
+*Cumulative result at 1% risk. At 2% the curve has the same shape and is twice as tall.*
 
 Gains come in steps from a few large trends, with long flat or losing stretches in between.
 Adding more symbols (LTC, LINK, AVAX and others) was tested: it increased risk faster than
@@ -166,9 +172,9 @@ it is git-ignored and must never be shared.
 | `timeframe` | `1m` | Candles of the price stream (monitoring and crash protection). The strategy uses 4h. |
 | `capital` | `1000.0` | Reference capital for position sizing (USDT) |
 | `leverage` | `10` | Leverage set on Binance. Actual exposure is still capped at 3 × capital. |
-| `risk_per_trade` | `0.01` | Share of capital risked per trade |
+| `risk_per_trade` | `0.02` | Share of capital risked per trade |
 | `max_concurrent_trades` | `2` | Maximum open positions |
-| `max_drawdown_pct` | `0.20` | Drawdown guard threshold |
+| `max_drawdown_pct` | `0.35` | Drawdown guard threshold (about the worst historical drop at 2% risk) |
 
 **`strategy` section**
 

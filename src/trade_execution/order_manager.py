@@ -10,7 +10,8 @@ from src.monitoring.alerting import send_telegram_alert
 from src.monitoring.metrics import get_current_atr, get_current_adx
 from src.trade_execution.ultra_aggressive_trailing import (
     TrailingStopManager, format_price, format_quantity, get_exchange_precision,
-    place_conditional_order, cancel_bot_conditional_orders
+    place_conditional_order, cancel_bot_conditional_orders, cancel_conditional_order,
+    get_open_conditional_orders, BOT_STOP_PREFIX
 )
 from src.trade_execution.market_crash_protector import MarketCrashProtector
 from src.trade_execution.position_sizing import calculate_risk_based_quantity
@@ -68,23 +69,39 @@ def init_trailing_stop_manager(client, stop_policy=None, take_profit_pct=0.08, a
                 continue
             amt = float(live['positionAmt'])
             position_type = 'long' if amt > 0 else 'short'
-            # Each restart used to add one more stop next to the previous run's: remove the
-            # bot's own leftovers first so exactly one protective stop exists.
-            leftovers = cancel_bot_conditional_orders(client, symbol)
-            if leftovers:
-                logger.info(f"[TrailingStopManager] Cancelled {leftovers} leftover bot stop(s) for {symbol}")
+            # The previous run's stop is still resting on the exchange. Keep it until the new one
+            # is placed (cancelling first left the position unprotected for several seconds),
+            # and never loosen it: the policy recomputes the stop from the entry, which can be
+            # looser than a stop that was trailed over many bars.
+            entry = float(live.get('entryPrice') or entry_price)
+            leftovers = [o for o in get_open_conditional_orders(client, symbol)
+                         if str(o.get("clientAlgoId", "")).startswith(BOT_STOP_PREFIX)]
+            stop_price = ts_manager.stop_price_for(symbol, position_type, entry)
+            resting = [float(o["triggerPrice"]) for o in leftovers if o.get("triggerPrice")]
+            if resting:
+                tightest = max(resting) if position_type == 'long' else min(resting)
+                if stop_price is None or (tightest > stop_price if position_type == 'long' else tightest < stop_price):
+                    stop_price = tightest
             restored.add(symbol)
             ts_id = ts_manager.initialize_trailing_stop(
                 symbol=symbol,
-                entry_price=float(live.get('entryPrice') or entry_price),
+                entry_price=entry,
                 position_type=position_type,
                 quantity=abs(amt),
                 atr=get_current_atr(client, symbol),
                 adx=get_current_adx(client, symbol),
-                trade_id=str(trade_id)
+                trade_id=str(trade_id),
+                stop_price=stop_price
             )
             if ts_id:
-                logger.info(f"[TrailingStopManager] Restored trailing stop for {symbol}, trade_id={trade_id}, stop_loss={stop_loss}")
+                for o in leftovers:
+                    if str(o.get("algoId")) != str(ts_id):
+                        try:
+                            cancel_conditional_order(client, symbol, o["algoId"])
+                        except Exception as e:
+                            logger.warning(f"[TrailingStopManager] Could not cancel previous stop {o.get('algoId')} for {symbol}: {e}")
+                logger.info(f"[TrailingStopManager] Restored stop for {symbol} at {ts_manager.stops[symbol].stop_loss_price} "
+                            f"(trade_id={trade_id}, replaced {len(leftovers)} resting stop(s))")
             else:
                 # Same rule as for a fresh entry: never leave a live position without a stop
                 # (e.g. the strategy's stop level was already crossed while the bot was down).
@@ -378,13 +395,16 @@ class EnhancedOrderManager:
         return close_open_position(self.client, symbol)
 
     def check_open_position(self, symbol, side, current_positions):
+        """Returns (has_position, qty). has_position is None when the exchange could not be read
+        (network error, empty reply): callers must then leave the position and its stop alone
+        instead of treating the symbol as flat."""
         position_qty = 0.0
         has_position = False
         try:
             position_info = self.client.get_position_risk(symbol=symbol)
             if position_info is None:
                 logger.warning(f"[Position Check] No position data returned for {symbol}")
-                return False, 0.0
+                return None, 0.0
             for pos in position_info:
                 if pos['symbol'] == symbol:
                     qty = float(pos['positionAmt'])
@@ -412,14 +432,16 @@ class EnhancedOrderManager:
             return has_position, position_qty
         except BinanceAPIException as e:
             logger.error(f"[Position Check Error] For {symbol}: {e}")
-            return False, 0.0
+            return None, 0.0
         except Exception as e:
             logger.error(f"[Position Check Error] For {symbol}: {str(e)}")
-            return False, 0.0
+            return None, 0.0
 
     def clean_orphaned_trailing_stops(self, ts_manager):
         for symbol in self.symbols:
             has_position, _ = self.check_open_position(symbol, None, self.current_positions)
+            if has_position is None:
+                continue  # exchange unreadable: never drop a stop on a guess
             if not has_position and ts_manager.has_trailing_stop(symbol):
                 logger.warning(f"[OrderManager] No position found for {symbol}, removing trailing stop")
                 ts_manager.close_position(symbol)

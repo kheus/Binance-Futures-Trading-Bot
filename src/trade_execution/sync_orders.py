@@ -87,8 +87,10 @@ def sync_binance_trades_with_postgres(client: UMFutures, symbols, ts_manager: Tr
                 logger.debug(f"[sync_orders] Position check for {symbol}: has_position={has_position}, qty={position_qty}")
             except Exception as e:
                 logger.error(f"[sync_orders] Failed to check position for {symbol}: {e}")
-                has_position = False
-                position_qty = 0.0
+                has_position = None
+            if has_position is None:
+                logger.warning(f"[sync_orders] Position for {symbol} unknown (exchange unreadable) - skipping sync for it")
+                continue
 
             # 1. Récupération des ordres ouverts avec gestion d'erreur renforcée
             try:
