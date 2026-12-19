@@ -20,7 +20,8 @@ with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
 
 DB_CONFIG = config["database"]["postgresql"]
 HOST = DB_CONFIG["host"]
-DBNAME = DB_CONFIG["database"]
+# BOT_DB_NAME lets a testnet run use its own database, so it never touches live trade history.
+DBNAME = os.getenv("BOT_DB_NAME") or DB_CONFIG["database"]
 USER = DB_CONFIG["user"]
 PASSWORD = DB_CONFIG["password"]
 PORT = DB_CONFIG.get("port", 5432)
@@ -694,7 +695,7 @@ def calculate_real_pnl(entry_price, close_price, quantity, leverage, side):
     la marge requise, jamais le PnL en USDT d'une position donnee).
     """
     try:
-        if side.lower() == "long":
+        if str(side).lower() in ("long", "buy"):
             pnl = (close_price - entry_price) * quantity
         else:
             pnl = (entry_price - close_price) * quantity

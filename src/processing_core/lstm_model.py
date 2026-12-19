@@ -35,6 +35,7 @@ INTERVAL = config["binance"].get("timeframe", "1h")
 LIMIT = config["binance"].get("limit", 500)
 
 logger = logging.getLogger(__name__)
+os.makedirs("logs", exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - [%(name)s] %(message)s',
@@ -153,6 +154,11 @@ def train_or_load_model(df, symbol):
         else:
             logger.warning(f"[Model] No metrics found in database for {symbol}, falling back to calculate_indicators")
             df = calculate_indicators(df.set_index(pd.to_datetime(df['timestamp'] * 10**6)), symbol)
+            # calculate_indicators names its columns RSI/MACD/ADX; the model expects lowercase
+            # (as stored in the metrics table) - without this the fallback always failed and
+            # the bot silently ran on the mock model.
+            if df is not None:
+                df = df.rename(columns={'RSI': 'rsi', 'MACD': 'macd', 'ADX': 'adx'})
             if df is None or not all(col in df.columns for col in ['rsi', 'macd', 'adx']):
                 logger.error(f"[Model] Failed to calculate indicators for {symbol}")
                 return None, None

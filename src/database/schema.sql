@@ -2,9 +2,8 @@
 -- Drop unused table
 DROP TABLE IF EXISTS price_history;
 
--- Create orders table
-DROP TABLE IF EXISTS orders;
-CREATE TABLE orders (
+-- Create orders table (never dropped: it holds the order history)
+CREATE TABLE IF NOT EXISTS orders (
     order_id VARCHAR(64) PRIMARY KEY,
     symbol VARCHAR(20),
     side VARCHAR(10),
@@ -79,6 +78,15 @@ CREATE TABLE IF NOT EXISTS metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_symbol ON metrics(symbol);
 CREATE INDEX IF NOT EXISTS idx_metrics_timestamp ON metrics(timestamp);
+-- insert_metrics uses ON CONFLICT (symbol, timestamp): that needs a unique index, without
+-- which every metrics insert failed. If old duplicate rows prevent creating it, skip (and say so)
+-- rather than deleting data.
+DO $$
+BEGIN
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_metrics_symbol_timestamp ON metrics(symbol, timestamp);
+EXCEPTION WHEN unique_violation THEN
+    RAISE NOTICE 'metrics has duplicate (symbol, timestamp) rows - unique index not created';
+END $$;
 
 -- Create signals table
 CREATE TABLE IF NOT EXISTS signals (
@@ -92,6 +100,12 @@ CREATE TABLE IF NOT EXISTS signals (
     strategy VARCHAR(50),
     UNIQUE(symbol, timestamp)
 );
+-- Columns the code writes/reads that older versions of this file lacked (the live DB already
+-- has them; IF NOT EXISTS makes this a no-op there).
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS status VARCHAR(20);
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS quantity DECIMAL;
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS strategy_mode VARCHAR(20);
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS confidence DOUBLE PRECISION;
 CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signals(symbol);
 CREATE INDEX IF NOT EXISTS idx_signals_timestamp ON signals(timestamp);
 
@@ -110,7 +124,7 @@ CREATE TABLE IF NOT EXISTS training_data (
     prediction_correct BOOLEAN,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     created_at_real TIMESTAMP DEFAULT NOW(),
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at BIGINT,  -- epoch milliseconds: what db_handler/tracker write (matches the existing live DB)
     UNIQUE(symbol, timestamp)
 );
 CREATE INDEX IF NOT EXISTS idx_training_data_symbol ON training_data(symbol);

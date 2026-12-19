@@ -3,7 +3,9 @@ import logging
 import time
 import random
 from binance.um_futures import UMFutures
-from binance.exceptions import BinanceAPIException
+# UMFutures (binance-futures-connector) raises binance.error.ClientError/ServerError, not
+# python-binance's BinanceAPIException - catching only the latter caught nothing at all.
+from binance.error import Error as BinanceAPIException
 from src.database.db_handler import update_trade_on_close, connection_pool
 from src.monitoring.metrics import get_current_atr, get_current_adx
 from src.monitoring.alerting import send_telegram_alert
@@ -64,6 +66,55 @@ def format_quantity(client, symbol, quantity):
             return round(float(quantity), 3)
         return round(float(quantity), 2)
 
+# Since 2025-12-09 Binance USD-M Futures rejects conditional orders (STOP_MARKET,
+# TAKE_PROFIT_MARKET, ...) on /fapi/v1/order with -4120 STOP_ORDER_SWITCH_ALGO: they must go
+# through the Algo Order API. The connector has no wrapper for it, so call it signed directly.
+# The returned id is an algoId (not an orderId) and must be cancelled via the algo endpoint.
+BOT_STOP_PREFIX = "TS"
+
+
+def place_conditional_order(client, symbol, side, order_type, quantity, trigger_price, client_algo_id):
+    """Place a reduce-only conditional order through the Algo API. Returns the algoId."""
+    resp = client.sign_request("POST", "/fapi/v1/algoOrder", {
+        "algoType": "CONDITIONAL",
+        "symbol": symbol,
+        "side": side,
+        "type": order_type,
+        "quantity": quantity,
+        "triggerPrice": trigger_price,
+        "reduceOnly": "true",
+        "priceProtect": "true",
+        "clientAlgoId": client_algo_id,
+    })
+    algo_id = resp.get("algoId") if isinstance(resp, dict) else None
+    if not algo_id:
+        raise ValueError(f"Algo order returned no algoId: {resp}")
+    return algo_id
+
+
+def cancel_conditional_order(client, symbol, algo_id):
+    return client.sign_request("DELETE", "/fapi/v1/algoOrder", {"algoId": algo_id})
+
+
+def get_open_conditional_orders(client, symbol):
+    resp = client.sign_request("GET", "/fapi/v1/openAlgoOrders", {"symbol": symbol})
+    return resp if isinstance(resp, list) else []
+
+
+def cancel_bot_conditional_orders(client, symbol):
+    """Cancel the bot's own leftover stops for `symbol` (clientAlgoId starting with TS),
+    leaving any conditional order the user placed by hand untouched. Returns the count."""
+    cancelled = 0
+    for o in get_open_conditional_orders(client, symbol):
+        if str(o.get("clientAlgoId", "")).startswith(BOT_STOP_PREFIX):
+            try:
+                cancel_conditional_order(client, symbol, o["algoId"])
+                cancelled += 1
+            except Exception as e:
+                logger.warning(f"[{symbol}] Could not cancel leftover stop {o.get('algoId')}: {e}")
+    return cancelled
+
+
 def get_spread(client, symbol):
     try:
         # Use depth endpoint for Binance Futures
@@ -117,6 +168,28 @@ class UltraAgressiveTrailingStop:
             logger.error(f"[{self.symbol}] ❌ Failed to check position: {e}")
             return False, 0.0
 
+    def _market_close(self):
+        """Reduce-only market close of the live position size. Returns True if the position
+        is flat afterwards (or already was)."""
+        try:
+            positions = self.client.get_position_risk(symbol=self.symbol)
+            position = next((p for p in positions if p.get('symbol') == self.symbol and float(p.get('positionAmt', 0)) != 0), None)
+            if not position:
+                return True
+            amt = float(position['positionAmt'])
+            self.client.new_order(
+                symbol=self.symbol,
+                side='SELL' if amt > 0 else 'BUY',
+                type='MARKET',
+                quantity=format_quantity(self.client, self.symbol, abs(amt)),
+                reduceOnly=True,
+                newClientOrderId=f"close{int(time.time() * 1000)}"
+            )
+            return True
+        except Exception as e:
+            logger.error(f"[{self.symbol}] ❌ Market close failed: {e}")
+            return False
+
     def _initial_stop(self, entry_price, side):
         # For long: stop below entry; for short: stop above entry -> protects against adverse move
         if side == "long":
@@ -148,18 +221,14 @@ class UltraAgressiveTrailingStop:
 
         for attempt in range(self.max_retries):
             try:
-                order = self.client.new_order(
-                    symbol=self.symbol,
+                self.trailing_stop_order_id = place_conditional_order(
+                    self.client, self.symbol,
                     side='SELL' if self.position_type == 'long' else 'BUY',
-                    type='STOP_MARKET',
-                    quantity=str(self.quantity),
-                    stopPrice=str(self.stop_loss_price),
-                    priceProtect=True,
-                    reduceOnly=True,
-                    newClientOrderId=self._generate_client_order_id()
+                    order_type='STOP_MARKET',
+                    quantity=self.quantity,
+                    trigger_price=self.stop_loss_price,
+                    client_algo_id=self._generate_client_order_id()
                 )
-                # Binance may return orderId under different keys; normalize
-                self.trailing_stop_order_id = order.get('orderId') or order.get('orderId', None)
                 logger.info(f"[{self.symbol}] ✅ Initial stop placed at {self.stop_loss_price}, trade_id: {self.trade_id}")
                 return self.trailing_stop_order_id
             except BinanceAPIException as e:
@@ -196,7 +265,13 @@ class UltraAgressiveTrailingStop:
         # Take Profit check (close immediately if reached)
         if self._check_take_profit(current_price):
             logger.info(f"[{self.symbol}] 🎯 Take-profit hit at {current_price}, closing position")
-            self.close_position()
+            # The position itself must be flattened on the exchange. Only cancelling the stop
+            # (what close_position() does) would leave a leveraged position open with no stop.
+            if self._market_close():
+                self.close_position()
+            else:
+                logger.critical(f"[{self.symbol}] Take-profit market close failed - keeping the protective stop in place")
+                send_telegram_alert(f"🚨 Take-profit close failed for {self.symbol} - stop kept, check the position manually")
             return
 
         # compute profit percentage relative to entry
@@ -259,39 +334,50 @@ class UltraAgressiveTrailingStop:
             logger.debug(f"[{self.symbol}] No meaningful stop change (old={self.stop_loss_price}, new={new_stop})")
             return
 
-        # attempt to replace stop order atomically
+        # Replace the stop without ever leaving the position unprotected: place the new stop
+        # FIRST, and only cancel the old one once the new one is confirmed. Both are
+        # reduce-only, so briefly having two cannot open or flip a position. If placing the
+        # new stop fails, the old stop simply stays active.
+        old_order_id = self.trailing_stop_order_id
         try:
-            try:
-                if self.trailing_stop_order_id:
-                    self.client.cancel_order(symbol=self.symbol, orderId=self.trailing_stop_order_id)
-            except BinanceAPIException as e:
-                # log but continue to try placing a fresh stop (Binance may say order already filled/cancelled)
-                logger.debug(f"[{self.symbol}] Warning cancelling old stop: {e}")
-
-            order = self.client.new_order(
-                symbol=self.symbol,
+            new_order_id = place_conditional_order(
+                self.client, self.symbol,
                 side='SELL' if self.position_type == 'long' else 'BUY',
-                type='STOP_MARKET',
-                quantity=str(self.quantity),
-                stopPrice=str(new_stop),
-                priceProtect=True,
-                reduceOnly=True,
-                newClientOrderId=self._generate_client_order_id()
+                order_type='STOP_MARKET',
+                quantity=self.quantity,
+                trigger_price=new_stop,
+                client_algo_id=self._generate_client_order_id()
             )
-            self.trailing_stop_order_id = order.get('orderId') or self.trailing_stop_order_id
-            self.stop_loss_price = new_stop
-            logger.info(f"[{self.symbol}] ✅ Trailing stop updated to {new_stop}, trade_id: {self.trade_id}")
-            send_telegram_alert(f"Trailing stop updated for {self.symbol} to {new_stop}, trade_id: {self.trade_id}")
         except BinanceAPIException as e:
-            logger.error(f"[{self.symbol}] ❌ Binance API failed updating trailing stop: {e}")
+            logger.error(f"[{self.symbol}] ❌ Binance API failed placing new trailing stop (old stop {old_order_id} kept): {e}")
+            return
         except Exception as e:
-            logger.exception(f"[{self.symbol}] ❌ Unexpected error updating trailing stop: {e}")
+            logger.exception(f"[{self.symbol}] ❌ Unexpected error placing new trailing stop (old stop {old_order_id} kept): {e}")
+            return
 
-    def close_position(self):
+        self.trailing_stop_order_id = new_order_id
+        self.stop_loss_price = new_stop
+        if old_order_id:
+            try:
+                cancel_conditional_order(self.client, self.symbol, old_order_id)
+            except BinanceAPIException as e:
+                # Already filled/cancelled - harmless, the new stop is in place.
+                logger.debug(f"[{self.symbol}] Warning cancelling old stop {old_order_id}: {e}")
+        logger.info(f"[{self.symbol}] ✅ Trailing stop updated to {new_stop}, trade_id: {self.trade_id}")
+        send_telegram_alert(f"Trailing stop updated for {self.symbol} to {new_stop}, trade_id: {self.trade_id}")
+
+    def close_position(self, close_price=None):
+        """Cancel the protective stop and deactivate this tracker.
+
+        The trade is only written to the DB here when the caller knows the real exit price
+        (`close_price`). Otherwise main_bot books the close itself (single source of PnL
+        accounting) - writing here used to record an exit price of 0, because the stop price
+        had already been reset before it was used.
+        """
         try:
             if self.trailing_stop_order_id:
                 try:
-                    self.client.cancel_order(symbol=self.symbol, orderId=self.trailing_stop_order_id)
+                    cancel_conditional_order(self.client, self.symbol, self.trailing_stop_order_id)
                 except BinanceAPIException as e:
                     logger.debug(f"[{self.symbol}] cancel_order warning on close: {e}")
         except Exception as e:
@@ -300,12 +386,12 @@ class UltraAgressiveTrailingStop:
         self.trailing_stop_order_id = None
         self.stop_loss_price = 0.0
         logger.info(f"[{self.symbol}] ✅ Trailing stop removed for trade_id: {self.trade_id}")
-        if self.trade_id:
+        if self.trade_id and close_price:
             try:
                 update_trade_on_close(
                     symbol=self.symbol,
                     trade_id=self.trade_id,
-                    close_price=float(self.stop_loss_price),
+                    close_price=float(close_price),
                     reason="trailing_stop_closed",
                     entry_price=self.entry_price,
                     quantity=self.quantity,
@@ -333,8 +419,16 @@ class TrailingStopManager:
         return stop.trade_id == str(trade_id).replace('trade_', '')
 
     def initialize_trailing_stop(self, symbol, entry_price, position_type, quantity, atr=None, adx=None, trade_id=None, leverage=None):
-        if symbol not in self.stops or not self.stops[symbol].active:
-            self.stops[symbol] = UltraAgressiveTrailingStop(self.client, symbol)
+        existing = self.stops.get(symbol)
+        if existing and existing.active and existing.trailing_stop_order_id:
+            # Re-initializing an active tracker used to overwrite its order id, leaking the
+            # previous stop on the exchange (several paths - websocket, sync - can adopt the
+            # same position). Cancel the old stop before placing the new one.
+            try:
+                cancel_conditional_order(self.client, symbol, existing.trailing_stop_order_id)
+            except Exception as e:
+                logger.debug(f"[{symbol}] Could not cancel previous stop {existing.trailing_stop_order_id}: {e}")
+        self.stops[symbol] = UltraAgressiveTrailingStop(self.client, symbol)
         return self.stops[symbol].initialize(entry_price, position_type, quantity, atr=atr, adx=adx, trade_id=trade_id, leverage=leverage)
 
     def update_trailing_stop(self, symbol, current_price, atr=None, spread=None, adx=None, trade_id=None):

@@ -207,7 +207,9 @@ def calculate_prediction_accuracy(action, market_direction):
         return None
     return (
         (action in ['buy', 'close_sell'] and market_direction == 1) or
-        (action in ['sell', 'close_buy'] and market_direction == -1) or
+        # calculate_market_direction returns 1 (up) or 0 (down/flat), never -1: comparing to -1
+        # meant a sell prediction could never be counted as correct.
+        (action in ['sell', 'close_buy'] and market_direction == 0) or
         (action in ['hold', 'close_hold'] and market_direction == 0)
     )
 
@@ -221,7 +223,7 @@ def log_processing_results(symbol, processed):
         WHERE symbol = %s AND prediction_correct IS NOT NULL
         """
         accuracy_result = execute_query(query, (symbol,), fetch=True)
-        accuracy = accuracy_result[0][0] if accuracy_result else 0.0
+        accuracy = (accuracy_result[0][0] if accuracy_result else None) or 0.0  # NULL when nothing evaluated yet
         logger.info(f"[Tracker] Processed {processed} {symbol} records | Accuracy: {accuracy:.2f}%")
 
 def evaluate_signals(connection_pool):

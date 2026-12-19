@@ -16,7 +16,7 @@ from src.trade_execution.order_manager import init_trailing_stop_manager, Enhanc
 from src.trade_execution.sync_orders import get_current_atr, get_current_adx, sync_binance_trades_with_postgres
 from src.database.db_handler import insert_trade, insert_signal, insert_metrics, create_tables, insert_price_data, clean_old_data, update_trade_on_close
 from src.processing_core.signal_generator import DataPreprocessor, StrategySelector, check_signal
-from src.trade_execution.ultra_aggressive_trailing import TrailingStopManager, get_spread
+from src.trade_execution.ultra_aggressive_trailing import TrailingStopManager, get_spread, cancel_bot_conditional_orders
 from src.monitoring.metrics import record_trade_metric
 from src.monitoring.alerting import send_telegram_alert
 from src.performance.tracker import performance_tracker_loop, evaluate_signals
@@ -132,6 +132,11 @@ def _record_realized_pnl(pnl):
         logger.critical(f"[RiskGuard] Max drawdown breached (cumulative PNL={risk_state['cumulative_pnl']:.2f} <= -{MAX_DRAWDOWN:.2f}). Halting new entries.")
         send_telegram_alert(f"🚨 Max drawdown breached (cumulative PNL={risk_state['cumulative_pnl']:.2f}). New entries halted - restart the bot to resume.")
 
+# Websocket host must match the REST network: a testnet listen key is unknown on the live
+# stream host (and vice versa), so the user-data stream silently never delivers fills.
+IS_TESTNET = "testnet" in binance_config["base_url"]
+WS_STREAM_URL = "wss://fstream.binancefuture.com" if IS_TESTNET else "wss://fstream.binance.com"
+
 # Initialize Binance client
 try:
     client = UMFutures(
@@ -144,6 +149,9 @@ except Exception as e:
     raise
 
 # Initialize trailing stop manager and order manager
+# Tables must exist before the restore/sync below reads them (on a fresh database these ran
+# before main() created the schema and failed).
+create_tables()
 ts_manager = init_trailing_stop_manager(client)
 order_manager = EnhancedOrderManager(client, SYMBOLS)
 
@@ -172,166 +180,235 @@ except Exception as e:
     logger.error(f"❌ [Kafka] Failed to initialize consumer: {e}")
     raise
 
+# Orders that take us OUT of a position: protective stops, take-profits, and the bot's own
+# reduce-only closes. Binance reports the bot's stops as STOP_MARKET (not
+# TRAILING_STOP_MARKET), so matching on the order type alone missed every stop fill and
+# booked it as a brand-new entry.
+EXIT_ORDER_TYPES = {"STOP_MARKET", "TAKE_PROFIT_MARKET", "TRAILING_STOP_MARKET", "STOP", "TAKE_PROFIT"}
+EXIT_CLIENT_ID_PREFIXES = ("close", "emrgclose", "TS", "tp_")
+
+# Several paths can observe the same close (websocket fill, trailing-stop poller, close
+# signal, crash protector). The lock + "take the position out of current_positions first"
+# in _close_tracked_position guarantees each close is booked exactly once.
+_close_lock = threading.Lock()
+
+
+def _is_long(side):
+    """current_positions/DB use both 'buy'/'sell' and 'long'/'short' - accept either."""
+    return str(side).lower() in ("buy", "long")
+
+
+def _compute_pnl(side, entry_price, exit_price, qty):
+    # quantity is already the leveraged contract size, so the raw diff IS the PnL.
+    if _is_long(side):
+        return (exit_price - entry_price) * qty
+    return (entry_price - exit_price) * qty
+
+
+def _current_price(symbol):
+    return float(client.ticker_price(symbol=symbol)['price'])
+
+
+def _exchange_has_position(symbol):
+    positions = client.get_position_risk(symbol=symbol)
+    return any(p['symbol'] == symbol and float(p['positionAmt']) != 0 for p in positions)
+
+
+def _close_tracked_position(symbol, exit_price, source):
+    """Book the close of the position tracked for `symbol`: DB update, drawdown guard,
+    cancel any remaining protective stop. Returns the PnL, or None if nothing was tracked
+    (e.g. another path already booked this close)."""
+    with _close_lock:
+        position = current_positions.get(symbol)
+        current_positions[symbol] = None
+    ts_manager.close_position(symbol)  # cancels the tracked stop/TP order, if any
+    _sweep_bot_stops_if_flat(symbol)
+    if not position:
+        return None
+    trade_id = position.get('trade_id')
+    pnl = _compute_pnl(position['side'], float(position['price']), float(exit_price), float(position['quantity']))
+    if trade_id:
+        execute_query(
+            "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
+            (exit_price, pnl, trade_id)
+        )
+    _record_realized_pnl(pnl)
+    logger.info(f"[{source}] Position closed for {symbol}, trade_id={trade_id}, exit={exit_price}, PNL={pnl:.4f}")
+    return pnl
+
+
+# The position endpoint can lag a fresh fill by ~1s (seen on testnet): a single "no position"
+# read right after an entry made the bot book a fake close and cancel the stop of a live
+# position. Never conclude "flat" from one read.
+FLAT_CONFIRM_DELAY = 3
+
+
+def _confirmed_flat(symbol):
+    if _exchange_has_position(symbol):
+        return False
+    time.sleep(FLAT_CONFIRM_DELAY)
+    return not _exchange_has_position(symbol)
+
+
+def _sweep_bot_stops_if_flat(symbol):
+    """Safety net: once the exchange position is flat, no bot stop (clientAlgoId TS...) may stay
+    open - one left behind would wait silently and could act on the NEXT position."""
+    try:
+        if _confirmed_flat(symbol):
+            swept = cancel_bot_conditional_orders(client, symbol)
+            if swept:
+                logger.warning(f"[Cleanup] Cancelled {swept} orphaned bot stop(s) for {symbol}")
+    except Exception as e:
+        logger.error(f"[Cleanup] Orphaned stop sweep failed for {symbol}: {e}")
+
+
+def _fill_price(order):
+    """'ap' (avg price) is the string "0" until filled - a truthy string, which is why
+    `order['ap'] or order['p']` never fell back. Parse each candidate as a number."""
+    for key in ("ap", "L", "p"):
+        try:
+            value = float(order.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return value
+    return None
+
+
 def handle_order_update(message):
     try:
         logger.debug(f"[WebSocket] Received message: {message}")
-        if 'e' in message and message['e'] == 'ORDER_TRADE_UPDATE':
-            order = message['o']
-            order_data = {
-                'order_id': str(order['i']),
-                'symbol': order['s'],
-                'side': order['S'].lower(),
-                'quantity': float(order['q']),
-                'price': float(order['ap'] or order['p']),
-                'timestamp': order['T'],
-                'status': order['X'].lower(),
-                'is_trailing': order['o'] == 'TRAILING_STOP_MARKET',
-                'trade_id': order.get('c', str(int(order['T']))).replace('trade_', '')  # Normalize trade_id
-            }
-            logger.debug(f"[WebSocket] Processing order update for {order_data['symbol']}: order_id={order_data['order_id']}, trade_id={order_data['trade_id']}, status={order_data['status']}")
-            if order_data['status'] == 'filled':
-                if order_data['is_trailing']:
-                    # Trailing stop exécuté
-                    symbol = order_data['symbol']
-                    trade_id = order_data['trade_id']
-                    exit_price = order_data['price']
-                    if symbol in ts_manager.stops and ts_manager.stops[symbol].trade_id == trade_id:
-                        qty = ts_manager.stops[symbol].quantity
-                        entry_price = ts_manager.stops[symbol].entry_price
-                        position_type = ts_manager.stops[symbol].position_type
-                        # quantity is already the leveraged contract size (capital*leverage/price
-                        # at entry), so the raw (exit-entry)*qty diff IS the final PnL - no
-                        # leverage factor here, unlike a couple of the other close paths below.
-                        if position_type == 'long':
-                            pnl = (exit_price - entry_price) * qty
-                        else:
-                            pnl = (entry_price - exit_price) * qty
-                        execute_query(
-                            "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
-                            (exit_price, pnl, trade_id)
-                        )
-                        _record_realized_pnl(pnl)
-                        ts_manager.close_position(symbol)
-                        current_positions[symbol] = None
-                        logger.info(f"[WebSocket] Trailing stop executed for {symbol}, trade_id={trade_id}, PNL={pnl}")
-                    else:
-                        logger.warning(f"[WebSocket] Trailing stop mismatch for {symbol}, trade_id={trade_id}")
-                else:
-                    # Ordre normal (non trailing stop)
-                    trade_data = {
-                        'order_id': order_data['order_id'],
-                        'symbol': order_data['symbol'],
-                        'side': order_data['side'],
-                        'quantity': order_data['quantity'],
-                        'price': order_data['price'],
-                        'stop_loss': None,
-                        'take_profit': None,
-                        'timestamp': order_data['timestamp'],
-                        'pnl': 0.0,
-                        'is_trailing': order_data['is_trailing'],
-                        'trade_id': order_data['trade_id']
-                    }
-                    insert_trade(trade_data)
-                    current_positions[order_data['symbol']] = {
-                        'side': order_data['side'],
-                        'quantity': order_data['quantity'],
-                        'price': order_data['price'],
-                        'trade_id': order_data['trade_id']
-                    }
-                    # Orders placed by place_enhanced_order already get their protective stop
-                    # attached atomically at placement time - only step in here for an order
-                    # this bot doesn't already have a trailing stop tracked for (e.g. one
-                    # placed/filled outside the normal signal path). Calling
-                    # initialize_trailing_stop twice for the same trade would place a second,
-                    # untracked STOP_MARKET order on the exchange instead of updating the first.
-                    if not ts_manager.has_trailing_stop(order_data['symbol']):
-                        atr = get_current_atr(client, order_data['symbol'])
-                        adx = get_current_adx(client, order_data['symbol'])
-                        stop_id = ts_manager.initialize_trailing_stop(
-                            symbol=order_data['symbol'],
-                            entry_price=order_data['price'],
-                            position_type='long' if order_data['side'] == 'buy' else 'short',
-                            quantity=order_data['quantity'],
-                            atr=atr,
-                            adx=adx,
-                            trade_id=order_data['trade_id'],
-                            leverage=LEVERAGE
-                        )
-                        if stop_id:
-                            trade_data['is_trailing'] = True
-                            insert_trade(trade_data)
-                            logger.info(f"[WebSocket] Initialized trailing stop for {order_data['symbol']}, trade_id={order_data['trade_id']}")
-                        else:
-                            logger.error(f"❌ [WebSocket] Failed to attach protective stop for {order_data['symbol']}, trade_id={order_data['trade_id']}")
-                            send_telegram_alert(f"Failed to attach protective stop for {order_data['symbol']} - check position manually")
-                
-                # Create a table for the trade
-                table = Table(title=f"Trade Executed for {order_data['symbol']}")
-                table.add_column("Field", style="cyan")
-                table.add_column("Value", style="magenta")
-                table.add_row("Order ID", order_data['order_id'])
-                table.add_row("Symbol", order_data['symbol'])
-                table.add_row("Side", order_data['side'])
-                table.add_row("Quantity", f"{order_data['quantity']:.2f}")
-                table.add_row("Price", f"{order_data['price']:.4f}")
-                table.add_row("Timestamp", str(order_data['timestamp']))
-                table.add_row("Trade ID", order_data['trade_id'])
-                console.log(table)
-            
-            elif order_data['status'] in ['canceled', 'rejected', 'expired']:
-                if order_data['is_trailing'] and ts_manager.has_trailing_stop(order_data['symbol']):
-                    ts_manager.close_position(order_data['symbol'])
-                    logger.info(f"[WebSocket] Trailing stop order {order_data['order_id']} for {order_data['symbol']} {order_data['status']}")
-            
-            # Vérifier si la position est toujours ouverte sur Binance
-            positions = client.get_position_risk(symbol=order_data['symbol'])
-            position = next((p for p in positions if p['symbol'] == order_data['symbol'] and float(p['positionAmt']) != 0), None)
-            if not position and current_positions.get(order_data['symbol']):
-                trade_id = current_positions[order_data['symbol']].get('trade_id')
-                if trade_id:
-                    ticker = client.get_symbol_ticker(symbol=order_data['symbol'])
-                    exit_price = float(ticker['price'])
-                    qty = float(current_positions[order_data['symbol']]['quantity'])
-                    entry_price = float(current_positions[order_data['symbol']]['price'])
-                    side = current_positions[order_data['symbol']]['side']
-                    if side == 'long':
-                        pnl = (exit_price - entry_price) * qty
-                    else:
-                        pnl = (entry_price - exit_price) * qty
-                    execute_query(
-                        "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
-                        (exit_price, pnl, trade_id)
+        if message.get('e') != 'ORDER_TRADE_UPDATE':
+            return
+        order = message['o']
+        symbol = order['s']
+        status = order['X'].lower()
+        order_type = order['o']
+        client_id = order.get('c', '') or ''
+        order_id = str(order['i'])
+        is_exit = (
+            bool(order.get('R'))            # reduce-only
+            or bool(order.get('cp'))        # close-position
+            or order_type in EXIT_ORDER_TYPES
+            or client_id.startswith(EXIT_CLIENT_ID_PREFIXES)
+        )
+        logger.debug(f"[WebSocket] {symbol} order {order_id} ({order_type}, client_id={client_id}) status={status} exit={is_exit}")
+
+        if status == 'filled':
+            price = _fill_price(order)
+            if is_exit:
+                # A stop / TP / close filled. A partial reduce (position still open) is not a close.
+                if _exchange_has_position(symbol):
+                    logger.info(f"[WebSocket] Partial exit fill for {symbol} (order {order_id}), position still open")
+                    return
+                exit_price = price or _current_price(symbol)
+                _close_tracked_position(symbol, exit_price, source="WebSocket")
+            elif client_id.startswith("trade_"):
+                # The bot's own entry: place_enhanced_order already tracks it, inserts it and
+                # attaches its stop. Re-inserting/re-stopping it here created duplicates.
+                logger.debug(f"[WebSocket] Own entry fill for {symbol} ({client_id}), already handled by the order path")
+            else:
+                # Entry placed outside the bot (e.g. manually): adopt it and protect it.
+                side = 'long' if order['S'].upper() == 'BUY' else 'short'
+                quantity = float(order.get('z') or order['q'])
+                trade_id = client_id or str(order['T'])
+                trade_data = {
+                    'order_id': order_id,
+                    'symbol': symbol,
+                    'side': order['S'].lower(),
+                    'quantity': quantity,
+                    'price': price,
+                    'stop_loss': None,
+                    'take_profit': None,
+                    'timestamp': order['T'],
+                    'pnl': 0.0,
+                    'is_trailing': False,
+                    'trade_id': trade_id
+                }
+                current_positions[symbol] = {'side': side, 'quantity': quantity, 'price': price, 'trade_id': trade_id}
+                if not ts_manager.has_trailing_stop(symbol):
+                    stop_id = ts_manager.initialize_trailing_stop(
+                        symbol=symbol,
+                        entry_price=price,
+                        position_type=side,
+                        quantity=quantity,
+                        atr=get_current_atr(client, symbol),
+                        adx=get_current_adx(client, symbol),
+                        trade_id=trade_id,
+                        leverage=LEVERAGE
                     )
-                    _record_realized_pnl(pnl)
-                    ts_manager.close_position(order_data['symbol'])
-                    current_positions[order_data['symbol']] = None
-                    logger.info(f"[WebSocket] Position closed for {order_data['symbol']}, trade_id={trade_id}, PNL={pnl}")
+                    if stop_id:
+                        trade_data['is_trailing'] = True
+                        logger.info(f"[WebSocket] Adopted external entry and attached stop for {symbol}, trade_id={trade_id}")
+                    else:
+                        logger.error(f"❌ [WebSocket] Failed to attach protective stop for {symbol}, trade_id={trade_id}")
+                        send_telegram_alert(f"Failed to attach protective stop for {symbol} - check position manually")
+                insert_trade(trade_data)
+
+            table = Table(title=f"Order Filled for {symbol}")
+            table.add_column("Field", style="cyan")
+            table.add_column("Value", style="magenta")
+            table.add_row("Order ID", order_id)
+            table.add_row("Type", order_type)
+            table.add_row("Side", order['S'].lower())
+            table.add_row("Quantity", str(order.get('z') or order['q']))
+            table.add_row("Price", f"{price:.4f}" if price else "N/A")
+            table.add_row("Exit", str(is_exit))
+            console.log(table)
+
+        elif status in ('canceled', 'rejected', 'expired'):
+            # Our own stop replacement cancels the previous stop on purpose - only the ACTIVE
+            # stop disappearing is a problem. Never drop the tracker here: that would cancel
+            # the stop that is still protecting the position.
+            stop = ts_manager.stops.get(symbol)
+            if stop and stop.active and str(stop.trailing_stop_order_id) == order_id:
+                logger.critical(f"[WebSocket] Active protective stop {order_id} for {symbol} was {status}!")
+                send_telegram_alert(f"🚨 Protective stop for {symbol} was {status} - position may be unprotected, check manually")
     except Exception as e:
         logger.error(f"❌ [WebSocket] Error handling order update: {str(e)}")
         send_telegram_alert(f"WebSocket order update error: {str(e)}")
 
+def _on_ws_message(_socket_manager, raw_message):
+    """binance-futures-connector 4.x delivers raw JSON strings to the client's on_message."""
+    try:
+        message = json.loads(raw_message)
+    except (TypeError, ValueError):
+        logger.warning(f"[WebSocket] Non-JSON message ignored: {raw_message!r:.200}")
+        return
+    if isinstance(message, dict):
+        handle_order_update(message)
+
+
+# A listen key expires after 60 min without a keepalive: renew well before that.
+LISTEN_KEY_RENEW_SECONDS = 1800
+
+
 def start_websocket():
     max_retries = 5
     retry_delay = 5
+    ws_client = None
     while True:
         try:
-            ws_client = UMFuturesWebsocketClient()
+            # The message handler MUST be given to the constructor: user_data(...) has no
+            # callback parameter (it was swallowed by **kwargs), so fills were never handled.
+            ws_client = UMFuturesWebsocketClient(stream_url=WS_STREAM_URL, on_message=_on_ws_message)
             listen_key = client.new_listen_key()['listenKey']
-            logger.info(f"[WebSocket] Listen key: {listen_key}")
-            ws_client.user_data(
-                listen_key=listen_key,
-                id=1,
-                callback=handle_order_update
-            )
+            logger.info("[WebSocket] Listen key obtained")
+            ws_client.user_data(listen_key=listen_key, id=1)
             logger.info("[WebSocket] WebSocket client initialized. 🌐")
+            max_retries, retry_delay = 5, 5  # healthy again: reset the retry budget
             while True:
-                eventlet.sleep(3600)
+                eventlet.sleep(LISTEN_KEY_RENEW_SECONDS)
                 try:
                     client.renew_listen_key(listen_key)
                     logger.info("[WebSocket] Listen key renewed. 🔄")
                 except Exception as e:
                     logger.error(f"❌ [WebSocket] Failed to renew listen key: {e}")
                     send_telegram_alert(f"Failed to renew WebSocket listen key: {str(e)}")
+                    try:
+                        ws_client.stop()  # don't leak the old connection before reconnecting
+                    except Exception:
+                        pass
                     break
         except Exception as e:
             logger.error(f"❌ [WebSocket] Failed to initialize WebSocket: {e}")
@@ -361,24 +438,11 @@ async def trailing_stop_updater():
                     trade_id = current_positions[symbol].get('trade_id')
                 # Position fermée sur Binance
                 if current_positions.get(symbol) and not position:
-                    if trade_id:
-                        ticker = client.get_symbol_ticker(symbol=symbol)
-                        exit_price = float(ticker['price'])
-                        qty = float(current_positions[symbol]['quantity'])
-                        entry_price = float(current_positions[symbol]['price'])
-                        side = current_positions[symbol]['side']
-                        if side == 'long':
-                            pnl = (exit_price - entry_price) * qty
-                        else:
-                            pnl = (entry_price - exit_price) * qty
-                        execute_query(
-                            "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
-                            (exit_price, pnl, trade_id)
-                        )
-                        _record_realized_pnl(pnl)
-                        ts_manager.close_position(symbol)
-                        current_positions[symbol] = None
-                        logger.info(f"[Trailing Stop] Position closed for {symbol}, trade_id={trade_id}, PNL={pnl}")
+                    if not _confirmed_flat(symbol):
+                        continue  # fresh fill not yet visible in the position endpoint
+                    # Closed on the exchange (stop/TP hit) without the websocket having booked
+                    # it yet - book it here with the current price as best estimate.
+                    _close_tracked_position(symbol, _current_price(symbol), source="Trailing Stop")
                     continue
 
                 # Position ouverte sur Binance
@@ -444,24 +508,13 @@ async def fetch_price_data_fallback():
                     if crash_protector.check_market_crash(symbol, last_close):
                         logger.critical(f"[CrashProtector] Fast adverse move detected for {symbol} at {last_close}")
                         send_telegram_alert(f"⚠️ CRASH DETECTED for {symbol} at {last_close} - flattening any open position and pausing new entries")
-                        open_position = current_positions.get(symbol)
-                        if open_position:
+                        if current_positions.get(symbol):
                             closed = order_manager.close_open_position(symbol)
-                            ts_manager.close_position(symbol)
-                            if closed and open_position.get("price"):
-                                open_price = float(open_position["price"])
-                                close_price = float(closed["price"])
-                                qty = float(open_position["quantity"])
-                                side = open_position["side"]
-                                pnl = (close_price - open_price) * qty if side in ("buy", "long") else (open_price - close_price) * qty
-                                trade_id = open_position.get("trade_id")
-                                if trade_id:
-                                    execute_query(
-                                        "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
-                                        (close_price, pnl, trade_id)
-                                    )
-                                    _record_realized_pnl(pnl)
-                            current_positions[symbol] = None
+                            if closed:
+                                _close_tracked_position(symbol, float(closed["price"]), source="CrashProtector")
+                            else:
+                                logger.critical(f"[CrashProtector] Failed to flatten {symbol} - protective stop left in place")
+                                send_telegram_alert(f"🚨 Crash close failed for {symbol} - check the position manually")
                 except Exception as e:
                     logger.error(f"[Price Fetch] Error fetching 1m klines for {symbol}: {e}")
             await asyncio.sleep(PRICE_FETCH_INTERVAL)
@@ -480,6 +533,7 @@ async def main():
     last_sync_time = time.time()
     sync_interval = 120  # 2 minutes
     last_metrics_update = {symbol: 0 for symbol in SYMBOLS}
+    last_signal_eval = 0.0
 
     try:
         logger.info("[Main] Creating database tables 🛠️")
@@ -593,6 +647,9 @@ async def main():
                 try:
                     sync_binance_trades_with_postgres(client, SYMBOLS, ts_manager, current_positions)
                     order_manager.clean_orphaned_trailing_stops(ts_manager)  # Nettoyer les trailing stops orphelins
+                    for sym in SYMBOLS:
+                        if not current_positions.get(sym):
+                            _sweep_bot_stops_if_flat(sym)
                     logger.debug(f"[MainBot] Current positions after sync: {current_positions}")
                 except psycopg2.pool.PoolError as e:
                     logger.error(f"❌ [MainBot] Failed to sync trades due to connection pool exhaustion: {e}")
@@ -693,8 +750,16 @@ async def main():
                             if risk_state["trading_halted"]:
                                 logger.warning(f"[RiskGuard] Trading halted (max drawdown breached), skipping {action} signal for {symbol}")
                                 continue
+                            # One position per symbol: a buy signal while already long used to
+                            # open a SECOND entry (the repeated-action filter is reset by any
+                            # "hold" in between), doubling exposure while the stop - replaced by
+                            # the new entry's - only covered the new half. Check the exchange
+                            # too, in case the local state was cleared.
+                            if current_positions.get(symbol) or _exchange_has_position(symbol):
+                                logger.info(f"[RiskGuard] Position already open on {symbol}, skipping {action} signal (no pyramiding/flip)")
+                                continue
                             open_trade_count = sum(1 for p in current_positions.values() if p)
-                            if current_positions.get(symbol) is None and open_trade_count >= MAX_CONCURRENT_TRADES:
+                            if open_trade_count >= MAX_CONCURRENT_TRADES:
                                 logger.info(f"[RiskGuard] Max concurrent trades ({MAX_CONCURRENT_TRADES}) reached, skipping {action} signal for {symbol}")
                                 continue
                             # place_enhanced_order sizes the trade from risk_per_trade and
@@ -739,25 +804,8 @@ async def main():
                             # freshly risk-sized order - place_enhanced_order is for entries only.
                             order_details[symbol] = order_manager.close_open_position(symbol)
                             if order_details[symbol]:
-                                ts_manager.close_position(symbol)
-                                if last_order_details[symbol] and last_order_details[symbol].get("price"):
-                                    open_price = float(last_order_details[symbol]["price"])
-                                    close_price = float(order_details[symbol]["price"])
-                                    side = last_order_details[symbol]["side"]
-                                    qty = float(last_order_details[symbol]["quantity"])
-                                    if side == "buy":
-                                        pnl = (close_price - open_price) * qty
-                                    else:
-                                        pnl = (open_price - close_price) * qty
-                                    order_details[symbol]["pnl"] = pnl
-                                    trade_id = last_order_details[symbol].get("trade_id")
-                                    if trade_id:
-                                        execute_query(
-                                            "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s WHERE trade_id = %s",
-                                            (close_price, pnl, trade_id)
-                                        )
-                                        _record_realized_pnl(pnl)
-                                current_positions[symbol] = None
+                                pnl = _close_tracked_position(symbol, float(order_details[symbol]["price"]), source="Main")
+                                order_details[symbol]["pnl"] = pnl if pnl is not None else 0.0
                                 logger.info(f"[Main] Position closed for {symbol}, trade_id={order_details[symbol].get('order_id')}, PNL={order_details[symbol].get('pnl', 0.0)}")
                                 table = Table(title=f"Trade Closed for {symbol}")
                                 table.add_column("Field", style="cyan")
@@ -779,13 +827,18 @@ async def main():
                 logger.error(f"❌ [Kafka] Exception while processing candle for {symbol}: {e}")
                 continue
 
-            # === Evaluation des signaux déjà générés ===
-            try:
-                evaluate_signals(connection_pool)
-            except Exception as e:
-                logger.error(f"[Main] Signal evaluation error: {e}")
+            # === Evaluation des signaux déjà générés (au plus une fois par minute) ===
+            # Sleeping 60s after EVERY Kafka message only let the bot consume one candle per
+            # minute across all symbols: with N symbols it fell further behind every minute and
+            # traded on ever-staler prices. Throttle the evaluation instead, never the consumer.
+            if current_time - last_signal_eval >= 60:
+                try:
+                    evaluate_signals(connection_pool)
+                except Exception as e:
+                    logger.error(f"[Main] Signal evaluation error: {e}")
+                last_signal_eval = current_time
 
-            await asyncio.sleep(60)  # Évalue toutes les minutes
+            await asyncio.sleep(0)  # let the other tasks (trailing stops, price fetch) run
 
     except Exception as e:
         logger.error(f"[Main] Loop error: {e}")
