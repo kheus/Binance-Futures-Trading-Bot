@@ -66,7 +66,10 @@ console_handler.setFormatter(console_formatter)
 logging.basicConfig(
     level=logging.DEBUG,  # ← Affiche tout, même DEBUG
     handlers=[file_handler, console_handler],
-    encoding="utf-8-sig"
+    encoding="utf-8-sig",
+    # lstm_model (imported above) already called basicConfig, which made this call a no-op
+    # and sent every bot log to logs/lstm_model.log. force=True makes main_bot's setup win.
+    force=True
 )
 
 # === Logger spécifique à ce module ===

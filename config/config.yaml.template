@@ -24,8 +24,8 @@ binance:
   capital: 1000.0
   leverage: 10
   risk_per_trade: 0.01        # fraction of capital risked per trade at the stop
-  max_concurrent_trades: 1
-  max_drawdown_pct: 0.05      # halt new entries after losing this fraction of capital
+  max_concurrent_trades: 2   # BTC + ETH can both hold a position (2% total risk)
+  max_drawdown_pct: 0.20      # halt new entries after losing this fraction of capital (backtest max drawdown BTC+ETH 2022-2026: 17.5%)
 
 # Trading strategy. "trend_breakout" = 4h trend following (EMA regime + Donchian breakout,
 # ATR stop trailed at each closed bar, no fixed take-profit). "lstm" = legacy LSTM signals
