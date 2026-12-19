@@ -3,7 +3,7 @@
 
 const state = { overview: null, trades: [], strategy: [], filter: "current", lastUpdate: null };
 const $ = (id) => document.getElementById(id);
-const nf = (d) => new Intl.NumberFormat("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
+const nf = (d) => new Intl.NumberFormat("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v) ? "—" : nf(d).format(v));
 const priceDigits = (p) => (p >= 1000 ? 1 : p >= 10 ? 2 : 4);
 const fmtPrice = (p) => fmt(p, priceDigits(Math.abs(p || 0)));
@@ -14,23 +14,23 @@ const signed = (v, d = 2) => {
 };
 const pnlClass = (v) => (v >= 0.005 ? "gain" : v <= -0.005 ? "loss" : "");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const dateFmt = new Intl.DateTimeFormat("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const dateFmt = new Intl.DateTimeFormat("en-US", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const fmtDate = (v) => (v ? dateFmt.format(new Date(v)) : "—");
 const css = (name) => getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(name).trim();
-const STRAT_LABEL = { trend_breakout: "Tendance 4h", lstm: "LSTM (ancien)", inconnue: "Inconnue" };
+const STRAT_LABEL = { trend_breakout: "4h trend", lstm: "LSTM (legacy)", inconnue: "Unknown" };
 
 function ago(iso) {
-  if (!iso) return "jamais";
+  if (!iso) return "never";
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
-  if (s < 60) return `il y a ${Math.round(s)} s`;
-  if (s < 3600) return `il y a ${Math.round(s / 60)} min`;
-  if (s < 86400) return `il y a ${(s / 3600).toFixed(1).replace(".", ",")} h`;
-  return `il y a ${Math.round(s / 86400)} j`;
+  if (s < 60) return `${Math.round(s)}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${(s / 3600).toFixed(1)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
 }
 function until(ms) {
   const s = Math.max(0, (ms - Date.now()) / 1000);
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
-  return h ? `dans ${h} h ${String(m).padStart(2, "0")}` : `dans ${m} min`;
+  return h ? `in ${h} h ${String(m).padStart(2, "0")} min` : `in ${m} min`;
 }
 
 // ------------------------------------------------------------------ data loading
@@ -45,7 +45,7 @@ async function refreshFast() {
     state.overview = overview; state.trades = trades; state.lastUpdate = new Date();
     renderAll();
   } catch (e) {
-    showBanner(`Impossible de joindre le serveur du tableau de bord (${esc(e.message)}).`);
+    showBanner(`Cannot reach the dashboard server (${esc(e.message)}).`);
   }
 }
 async function refreshStrategy() {
@@ -85,15 +85,15 @@ function renderAll() {
   const o = state.overview;
   if (!o) return;
   const net = $("network");
-  net.textContent = o.network === "live" ? "⚠ COMPTE RÉEL" : "Testnet (argent fictif)";
+  net.textContent = o.network === "live" ? "⚠ LIVE ACCOUNT" : "Testnet (paper money)";
   net.className = "badge" + (o.network === "live" ? " live" : "");
-  $("strategy").textContent = `Stratégie : ${STRAT_LABEL[o.config.strategy] || o.config.strategy}`;
-  $("database").textContent = `Base : ${o.database}`;
-  $("updated").textContent = `Mis à jour ${state.lastUpdate.toLocaleTimeString("fr-FR")}`;
+  $("strategy").textContent = `Strategy: ${STRAT_LABEL[o.config.strategy] || o.config.strategy}`;
+  $("database").textContent = `Database: ${o.database}`;
+  $("updated").textContent = `Updated ${state.lastUpdate.toLocaleTimeString("en-US")}`;
 
   const problems = [];
-  if (o.account_error) problems.push(`Compte Binance illisible : ${esc(o.account_error)}`);
-  if (o.health.halted) problems.push("Garde-fou déclenché : pertes maximales atteintes, le bot n'ouvre plus de positions (redémarrage nécessaire).");
+  if (o.account_error) problems.push(`Cannot read the Binance account: ${esc(o.account_error)}`);
+  if (o.health.halted) problems.push("Drawdown guard triggered: maximum loss reached, the bot no longer opens positions (restart required).");
   showBanner(problems.map((p) => `✕ ${p}`).join("<br>"));
 
   renderKpis(); renderHealth(); renderPositions(); renderResults(); renderFeeds();
@@ -118,13 +118,13 @@ function renderKpis() {
   const openRisk = (a.positions || []).reduce((s, p) => s + Math.min(0, p.pnl_at_stop ?? 0), 0);
 
   $("kpis").innerHTML = [
-    kpi("Solde du compte", `${fmt(a.wallet)} <small class="muted">USDT</small>`, `Disponible : ${fmt(a.available)} USDT`),
-    kpi("Résultat latent", signed(a.unrealized), `${(a.positions || []).length} position(s) ouverte(s)`, pnlClass(a.unrealized)),
-    kpi("Résultat réalisé", signed(st.total), `${STRAT_LABEL[c.strategy] || c.strategy} · tous : ${signed(statsOf(all).total)}`, pnlClass(st.total)),
-    kpi("Trades fermés", `${st.n}`, st.winRate === null ? "aucun encore" : `${fmt(st.winRate * 100, 0)} % gagnants`),
-    kpi("Risque ouvert", `${fmt(-openRisk)} <small class="muted">USDT</small>`, "perte si tous les stops sont touchés"),
-    kpi("Garde-fou de pertes", `${fmt(Math.max(0, -sinceStart))} / ${fmt(limit, 0)}`,
-      `pertes réalisées depuis le démarrage · arrêt à ${fmt(c.max_drawdown_pct * 100, 0)} %`, "",
+    kpi("Account balance", `${fmt(a.wallet)} <small class="muted">USDT</small>`, `Available: ${fmt(a.available)} USDT`),
+    kpi("Unrealized PnL", signed(a.unrealized), `${(a.positions || []).length} open position(s)`, pnlClass(a.unrealized)),
+    kpi("Realized PnL", signed(st.total), `${STRAT_LABEL[c.strategy] || c.strategy} · all: ${signed(statsOf(all).total)}`, pnlClass(st.total)),
+    kpi("Closed trades", `${st.n}`, st.winRate === null ? "none yet" : `${fmt(st.winRate * 100, 0)}% winners`),
+    kpi("Open risk", `${fmt(-openRisk)} <small class="muted">USDT</small>`, "loss if every stop is hit"),
+    kpi("Drawdown guard", `${fmt(Math.max(0, -sinceStart))} / ${fmt(limit, 0)}`,
+      `realized losses since bot start · halts at ${fmt(c.max_drawdown_pct * 100, 0)}%`, "",
       `<div class="meter" role="meter" aria-valuenow="${Math.round(used * 100)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${used * 100}%"></span></div>`),
   ].join("");
 }
@@ -143,29 +143,29 @@ function renderHealth() {
   const candleIso = Object.values(h.candles).sort().pop();
   const next = state.strategy.length ? Math.min(...state.strategy.map((s) => s.next_close_time)) : null;
   $("health").innerHTML = [
-    chip(ageLevel(h.bot_last_log, 90, 600), "Bot", `dernier signe de vie ${ago(h.bot_last_log)}`),
-    chip(h.kafka ? "good" : "critical", "Kafka", h.kafka ? "connecté" : "injoignable"),
-    chip(ageLevel(candleIso, 180, 900), "Bougies", `dernière reçue ${ago(candleIso)}`),
-    chip(ageLevel(h.last_eval, 4.5 * 3600, 9 * 3600), "Stratégie", `dernière évaluation ${ago(h.last_eval)}`),
-    next ? `<span class="chip muted">Prochaine bougie 4h ${until(next + 1)} (${fmtDate(next + 1)})</span>` : "",
-    chip(h.halted ? "critical" : "good", "Garde-fou", h.halted ? "déclenché" : "actif, non déclenché"),
+    chip(ageLevel(h.bot_last_log, 90, 600), "Bot", `last heartbeat ${ago(h.bot_last_log)}`),
+    chip(h.kafka ? "good" : "critical", "Kafka", h.kafka ? "connected" : "unreachable"),
+    chip(ageLevel(candleIso, 180, 900), "Candles", `last received ${ago(candleIso)}`),
+    chip(ageLevel(h.last_eval, 4.5 * 3600, 9 * 3600), "Strategy", `last evaluation ${ago(h.last_eval)}`),
+    next ? `<span class="chip muted">Next 4h candle ${until(next + 1)} (${fmtDate(next + 1)})</span>` : "",
+    chip(h.halted ? "critical" : "good", "Drawdown guard", h.halted ? "triggered" : "armed, not triggered"),
   ].join("");
 }
 
 function renderPositions() {
   const positions = state.overview?.account?.positions || [];
   if (!positions.length) {
-    $("positions").innerHTML = `<p class="muted">Aucune position ouverte. Le bot attend une cassure sur bougie 4h clôturée.</p>`;
+    $("positions").innerHTML = `<p class="muted">No open position. The bot is waiting for a breakout on a closed 4h candle.</p>`;
     return;
   }
   const rows = positions.map((p) => {
     const covered = p.stops.filter((s) => s.bot).reduce((s, x) => s + x.qty, 0);
-    const stopNote = p.stop === null ? `<span class="loss">✕ aucun stop</span>`
-      : covered + 1e-12 < p.qty ? `<span class="loss">! stop partiel (${fmt(covered, 3)})</span>` : "✓ couvert";
+    const stopNote = p.stop === null ? `<span class="loss">✕ no stop</span>`
+      : covered + 1e-12 < p.qty ? `<span class="loss">! partial stop (${fmt(covered, 3)})</span>` : "✓ covered";
     const atStop = p.pnl_at_stop;
     return `<tr>
       <td><b>${esc(p.symbol)}</b></td>
-      <td class="side">${p.side === "long" ? "▲ Achat" : "▼ Vente à découvert"}</td>
+      <td class="side">${p.side === "long" ? "▲ Long" : "▼ Short"}</td>
       <td class="r">${fmt(p.qty, 3)}</td>
       <td class="r">${fmtPrice(p.entry)}</td>
       <td class="r">${fmtPrice(p.mark)}</td>
@@ -176,10 +176,10 @@ function renderPositions() {
       <td class="r">${fmt(p.notional)}</td></tr>`;
   }).join("");
   $("positions").innerHTML = `<div class="table-scroll"><table>
-    <thead><tr><th>Paire</th><th>Sens</th><th class="r">Quantité</th><th class="r">Entrée</th><th class="r">Prix actuel</th>
-    <th class="r">Résultat latent</th><th class="r">Stop</th><th>Protection</th>
-    <th class="r" title="Résultat si le stop est touché : négatif = risque, positif = gain verrouillé">Résultat au stop</th>
-    <th class="r">Exposition (USDT)</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    <thead><tr><th>Symbol</th><th>Side</th><th class="r">Quantity</th><th class="r">Entry</th><th class="r">Mark price</th>
+    <th class="r">Unrealized PnL</th><th class="r">Stop</th><th>Protection</th>
+    <th class="r" title="PnL if the stop is hit: negative = risk, positive = locked-in profit">PnL at stop</th>
+    <th class="r">Exposure (USDT)</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function renderSymbols() {
@@ -192,12 +192,12 @@ function renderSymbols() {
         <div class="sym-head"><div class="sym-title" data-role="title"></div><div data-role="pills"></div></div>
         <div class="sym-facts" data-role="facts"></div>
         <div class="legend">
-          <span><i class="sw-up"></i>Bougie haussière</span><span><i class="sw-down"></i>Bougie baissière</span>
-          <span><i class="sw-ema"></i>Moyenne EMA ${state.overview?.config?.params?.ema_len ?? 200}</span>
-          <span><i class="sw-band"></i>Canal (plus haut / plus bas ${state.overview?.config?.params?.donchian ?? 20})</span>
-          <span><i class="sw-level"></i>Entrée / stop</span>
+          <span><i class="sw-up"></i>Up candle</span><span><i class="sw-down"></i>Down candle</span>
+          <span><i class="sw-ema"></i>EMA ${state.overview?.config?.params?.ema_len ?? 200}</span>
+          <span><i class="sw-band"></i>Channel (${state.overview?.config?.params?.donchian ?? 20}-bar high / low)</span>
+          <span><i class="sw-level"></i>Entry / stop</span>
         </div>
-        <div class="chart-wrap"><canvas height="300" data-role="chart" role="img" aria-label="Graphique 4h de ${s.symbol}"></canvas>
+        <div class="chart-wrap"><canvas height="300" data-role="chart" role="img" aria-label="${s.symbol} 4h chart"></canvas>
           <div class="tooltip" data-role="tip" hidden></div></div>
       </article>`).join("");
   }
@@ -206,18 +206,18 @@ function renderSymbols() {
     const pos = positions.find((p) => p.symbol === s.symbol);
     const up = s.regime === "up";
     card.querySelector('[data-role="title"]').innerHTML =
-      `<h2>${esc(s.symbol)}</h2><span class="price num">${fmtPrice(s.price)}</span><span class="muted">bougies 4h</span>`;
+      `<h2>${esc(s.symbol)}</h2><span class="price num">${fmtPrice(s.price)}</span><span class="muted">4h candles</span>`;
     card.querySelector('[data-role="pills"]').innerHTML =
-      `<span class="pill">${up ? "▲ Au-dessus de l'EMA : achats seulement" : "▼ Sous l'EMA : ventes seulement"}</span> ` +
-      (pos ? `<span class="pill">Position : ${pos.side === "long" ? "achat" : "vente"} ${fmt(pos.qty, 3)}</span>`
-           : `<span class="pill">Pas de position</span>`);
-    const trig = up ? `Achat si clôture > ${fmtPrice(s.next_hi)}` : `Vente si clôture < ${fmtPrice(s.next_lo)}`;
+      `<span class="pill">${up ? "▲ Above EMA: longs only" : "▼ Below EMA: shorts only"}</span> ` +
+      (pos ? `<span class="pill">Position: ${pos.side === "long" ? "long" : "short"} ${fmt(pos.qty, 3)}</span>`
+           : `<span class="pill">No position</span>`);
+    const trig = up ? `Long if close > ${fmtPrice(s.next_hi)}` : `Short if close < ${fmtPrice(s.next_lo)}`;
     card.querySelector('[data-role="facts"]').innerHTML = [
-      ["Déclencheur (prochaine bougie)", pos ? "— (position ouverte)" : trig],
-      ["Distance au déclencheur", pos ? "—" : `${fmt(Math.abs(s.distance_pct), 2)} %`],
+      ["Trigger (next candle)", pos ? "— (position open)" : trig],
+      ["Distance to trigger", pos ? "—" : `${fmt(Math.abs(s.distance_pct), 2)}%`],
       [`EMA ${state.overview?.config?.params?.ema_len ?? 200}`, fmtPrice(s.ema)],
-      ["ATR (volatilité 4h)", fmtPrice(s.atr)],
-      ["Clôture de la bougie", `${fmtDate(s.next_close_time + 1)} (${until(s.next_close_time + 1)})`],
+      ["ATR (4h volatility)", fmtPrice(s.atr)],
+      ["Candle closes", `${fmtDate(s.next_close_time + 1)} (${until(s.next_close_time + 1)})`],
     ].map(([k, v]) => `<div class="fact"><div class="k">${k}</div><div class="v num">${v}</div></div>`).join("");
     drawCandles(card.querySelector('[data-role="chart"]'), card.querySelector('[data-role="tip"]'), s, pos);
   }
@@ -227,46 +227,46 @@ function renderResults() {
   const trades = filteredTrades();
   const closed = closedSorted(trades);
   const st = statsOf(closed);
-  const label = state.filter === "all" ? "tous les trades" : (STRAT_LABEL[currentStrategy()] || currentStrategy());
-  $("equity-sub").textContent = `${label} · ${st.n} trade(s) fermé(s), en USDT`;
+  const label = state.filter === "all" ? "all trades" : (STRAT_LABEL[currentStrategy()] || currentStrategy());
+  $("equity-sub").textContent = `${label} · ${st.n} closed trade(s), in USDT`;
   $("stats").innerHTML = [
-    ["Résultat total", `<span class="${pnlClass(st.total)}">${signed(st.total)}</span>`],
-    ["Trades fermés", st.n],
-    ["Taux de réussite", st.winRate === null ? "—" : `${fmt(st.winRate * 100, 0)} %`],
-    ["Gain moyen", st.avgWin === null ? "—" : signed(st.avgWin)],
-    ["Perte moyenne", st.avgLoss === null ? "—" : signed(st.avgLoss)],
-    ["Facteur de profit", st.pf === null ? "—" : fmt(st.pf, 2)],
-    ["Meilleur trade", st.best === null ? "—" : signed(st.best)],
-    ["Pire trade", st.worst === null ? "—" : signed(st.worst)],
-    ["Plus forte baisse", fmt(st.maxDD)],
+    ["Total PnL", `<span class="${pnlClass(st.total)}">${signed(st.total)}</span>`],
+    ["Closed trades", st.n],
+    ["Win rate", st.winRate === null ? "—" : `${fmt(st.winRate * 100, 0)}%`],
+    ["Average win", st.avgWin === null ? "—" : signed(st.avgWin)],
+    ["Average loss", st.avgLoss === null ? "—" : signed(st.avgLoss)],
+    ["Profit factor", st.pf === null ? "—" : fmt(st.pf, 2)],
+    ["Best trade", st.best === null ? "—" : signed(st.best)],
+    ["Worst trade", st.worst === null ? "—" : signed(st.worst)],
+    ["Max drawdown", fmt(st.maxDD)],
   ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
   drawEquity(closed);
 
   $("trades-sub").textContent = `${trades.length} trade(s) · ${label}`;
   if (!trades.length) {
-    $("trades").innerHTML = `<p class="muted">Aucun trade pour l'instant avec cette stratégie.</p>`;
+    $("trades").innerHTML = `<p class="muted">No trades yet with this strategy.</p>`;
     return;
   }
-  $("trades").innerHTML = `<table><thead><tr><th>Ouvert</th><th>Fermé</th><th>Paire</th><th>Sens</th><th>Stratégie</th>
-    <th class="r">Quantité</th><th class="r">Entrée</th><th class="r">Sortie</th><th class="r">Résultat</th><th>État</th></tr></thead><tbody>` +
+  $("trades").innerHTML = `<table><thead><tr><th>Opened</th><th>Closed</th><th>Symbol</th><th>Side</th><th>Strategy</th>
+    <th class="r">Quantity</th><th class="r">Entry</th><th class="r">Exit</th><th class="r">PnL</th><th>Status</th></tr></thead><tbody>` +
     trades.slice(0, 200).map((t) => `<tr>
       <td>${fmtDate(t.opened)}</td><td>${fmtDate(t.closed)}</td><td><b>${esc(t.symbol)}</b></td>
-      <td class="side">${t.side === "long" ? "▲ Achat" : "▼ Vente"}</td><td>${esc(STRAT_LABEL[t.strategy] || t.strategy)}</td>
+      <td class="side">${t.side === "long" ? "▲ Long" : "▼ Short"}</td><td>${esc(STRAT_LABEL[t.strategy] || t.strategy)}</td>
       <td class="r">${fmt(t.qty, 3)}</td><td class="r">${fmtPrice(t.entry)}</td><td class="r">${t.exit ? fmtPrice(t.exit) : "—"}</td>
       <td class="r ${pnlClass(t.pnl)}">${t.status === "closed" ? signed(t.pnl) : "—"}</td>
-      <td>${t.status === "closed" ? "Fermé" : "Ouvert"}</td></tr>`).join("") + `</tbody></table>`;
+      <td>${t.status === "closed" ? "Closed" : "Open"}</td></tr>`).join("") + `</tbody></table>`;
 }
 
-const EVENT_LABEL = { signal: "Signal", entry: "Entrée", exit: "Sortie", trail: "Stop déplacé", risk: "Garde-fou",
-  crash: "Krach", emergency: "Urgence", start: "Démarrage", restore: "Reprise", eval: "Bougie 4h" };
+const EVENT_LABEL = { signal: "Signal", entry: "Entry", exit: "Exit", trail: "Stop moved", risk: "Risk guard",
+  crash: "Crash", emergency: "Emergency", start: "Start", restore: "Restore", eval: "4h candle" };
 function renderFeeds() {
   const o = state.overview;
   $("events").innerHTML = o.events.length ? o.events.map((e) =>
     `<li><span class="when">${esc(e.time.slice(5, 16))}</span><span class="what"><span class="tag">${EVENT_LABEL[e.kind] || e.kind}</span>${esc(e.text.replace(/^\[[^\]]+\]\s*/, ""))}</span></li>`).join("")
-    : `<li><span class="when"></span><span class="what muted">Aucun événement récent dans le journal.</span></li>`;
+    : `<li><span class="when"></span><span class="what muted">No recent events in the log.</span></li>`;
   $("problems").innerHTML = o.problems.length ? o.problems.map((p) =>
-    `<li class="lvl-${p.level}"><span class="when">${esc(p.time.slice(5, 16))}</span><span class="what"><span class="tag">${p.level === "WARNING" ? "! Avertissement" : "✕ " + (p.level === "ERROR" ? "Erreur" : "Critique")}</span>${esc(p.text)}</span></li>`).join("")
-    : `<li><span class="when"></span><span class="what muted">✓ Aucune alerte récente.</span></li>`;
+    `<li class="lvl-${p.level}"><span class="when">${esc(p.time.slice(5, 16))}</span><span class="what"><span class="tag">${p.level === "WARNING" ? "! Warning" : "✕ " + (p.level === "ERROR" ? "Error" : "Critical")}</span>${esc(p.text)}</span></li>`).join("")
+    : `<li><span class="when"></span><span class="what muted">✓ No recent alerts.</span></li>`;
 }
 
 // ------------------------------------------------------------------ canvas charts
@@ -305,7 +305,7 @@ function drawCandles(canvas, tip, s, pos) {
   const pad = { l: 8, r: 78, t: 10, b: 24 };
   const levels = [];
   if (pos) {
-    levels.push({ v: pos.entry, label: `Entrée ${fmtPrice(pos.entry)}` });
+    levels.push({ v: pos.entry, label: `Entry ${fmtPrice(pos.entry)}` });
     if (pos.stop !== null) levels.push({ v: pos.stop, label: `Stop ${fmtPrice(pos.stop)}` });
   }
   let lo = Infinity, hi = -Infinity;
@@ -341,7 +341,7 @@ function drawCandles(canvas, tip, s, pos) {
     if (d.getHours() === 0 || i === 0) {
       if (X(i) - lastX > 70 && X(i) - 24 >= pad.l) {
         ctx.fillStyle = css("--text-secondary");
-        ctx.fillText(d.toLocaleDateString("fr-FR", { day: "2-digit", month: "short" }), X(i), h - pad.b + 7);
+        ctx.fillText(d.toLocaleDateString("en-US", { day: "2-digit", month: "short" }), X(i), h - pad.b + 7);
         lastX = X(i);
       }
     }
@@ -405,10 +405,10 @@ function drawCandles(canvas, tip, s, pos) {
     c2.beginPath(); c2.moveTo(Math.round(X(i)) + 0.5, pad.t); c2.lineTo(Math.round(X(i)) + 0.5, h - pad.b); c2.stroke();
     const row = (k, v) => `<div class="row"><span>${k}</span><b class="num">${v}</b></div>`;
     placeTip(tip, wrap, X(i), ev.clientY - r.top,
-      `<div class="t-title">${new Date(b.t).toLocaleString("fr-FR", { weekday: "short", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}${b.forming ? " · en cours" : ""}</div>` +
-      row("Ouverture", fmtPrice(b.o)) + row("Plus haut", fmtPrice(b.h)) + row("Plus bas", fmtPrice(b.l)) + row("Clôture", fmtPrice(b.c)) +
+      `<div class="t-title">${new Date(b.t).toLocaleString("en-US", { weekday: "short", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}${b.forming ? " · forming" : ""}</div>` +
+      row("Open", fmtPrice(b.o)) + row("High", fmtPrice(b.h)) + row("Low", fmtPrice(b.l)) + row("Close", fmtPrice(b.c)) +
       (b.ema !== null ? row("EMA", fmtPrice(b.ema)) : "") +
-      (b.hi !== null ? row("Canal haut", fmtPrice(b.hi)) + row("Canal bas", fmtPrice(b.lo)) : ""));
+      (b.hi !== null ? row("Channel high", fmtPrice(b.hi)) + row("Channel low", fmtPrice(b.lo)) : ""));
   };
   canvas.onmouseleave = () => { tip.hidden = true; drawCandles(canvas, tip, s, pos); };
 }
@@ -418,7 +418,7 @@ function drawEquity(closed) {
   const { ctx, w, h } = setupCanvas(canvas);
   if (!closed.length) {
     empty.hidden = false;
-    empty.textContent = "Aucun trade fermé pour l'instant. La courbe apparaîtra après la première sortie.";
+    empty.textContent = "No closed trades yet. The curve appears after the first exit.";
     canvas.onmousemove = null; tip.hidden = true;
     return;
   }
@@ -464,8 +464,8 @@ function drawEquity(closed) {
     const t = best.t, row = (k, v) => `<div class="row"><span>${k}</span><b class="num">${v}</b></div>`;
     placeTip(tip, wrap, X(best.x), Y(best.v),
       `<div class="t-title">Trade #${best.x} · ${esc(t.symbol)}</div>` +
-      row("Sens", t.side === "long" ? "Achat" : "Vente") + row("Résultat", signed(t.pnl)) +
-      row("Cumul", signed(best.v)) + row("Fermé", fmtDate(t.closed || t.opened)));
+      row("Side", t.side === "long" ? "Long" : "Short") + row("PnL", signed(t.pnl)) +
+      row("Cumulative", signed(best.v)) + row("Closed", fmtDate(t.closed || t.opened)));
   };
   canvas.onmouseleave = () => { tip.hidden = true; drawEquity(closed); };
 }
@@ -473,7 +473,7 @@ function drawEquity(closed) {
 // ------------------------------------------------------------------ controls
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  $("theme").textContent = theme === "light" ? "Thème sombre" : "Thème clair";
+  $("theme").textContent = theme === "light" ? "Dark theme" : "Light theme";
   localStorage.setItem("dash-theme", theme);
   if (state.overview) { renderAll(); renderSymbols(); }
 }
