@@ -138,6 +138,7 @@ TREND_MODE = STRATEGY == "trend_breakout"
 TREND_PARAMS = TrendParams.from_config(strategy_config) if TREND_MODE else None
 TREND_POLL_SECONDS = 30
 TREND_MAX_ENTRY_DELAY_MS = 15 * 60 * 1000  # never enter on a bar that closed longer ago
+DAILY_SUMMARY_HOUR = int((config.get("telegram") or {}).get("daily_summary_hour", 8))  # local time
 
 # Shared risk state, updated whenever a position closes (see _record_realized_pnl below).
 # Once cumulative realized losses exceed MAX_DRAWDOWN, new entries are blocked until restart.
@@ -265,6 +266,12 @@ def _close_tracked_position(symbol, exit_price, source):
         )
     _record_realized_pnl(pnl)
     logger.info(f"[{source}] Position closed for {symbol}, trade_id={trade_id}, exit={exit_price}, PNL={pnl:.4f}")
+    side = "LONG" if _is_long(position['side']) else "SHORT"
+    send_telegram_alert(
+        f"{'✅' if pnl >= 0 else '❌'} Closed {side} {symbol}: entry {float(position['price']):g} → exit {float(exit_price):g}\n"
+        f"PnL {pnl:+.2f} USDT ({pnl / CAPITAL * 100:+.1f}% of capital)\n"
+        f"Realized since bot start: {risk_state['cumulative_pnl']:+.2f} USDT"
+    )
     return pnl
 
 
@@ -514,21 +521,29 @@ async def trailing_stop_updater():
             send_telegram_alert(f"Error in trailing stop updater: {str(e)}")
             await asyncio.sleep(TRAILING_UPDATE_INTERVAL)
 
+def _alert_signal_skipped(symbol, action, reason):
+    side = "LONG" if action == "buy" else "SHORT"
+    send_telegram_alert(f"⚠️ Signal {side} {symbol} not executed: {reason}")
+
+
 def _enter_position(symbol, action, trade_id, max_leverage=None):
     """Risk-checked market entry with an attached protective stop. Returns the order details
     (also tracked in current_positions and the DB) or None when skipped or failed."""
     if risk_state["trading_halted"]:
         logger.warning(f"[RiskGuard] Trading halted (max drawdown breached), skipping {action} signal for {symbol}")
+        _alert_signal_skipped(symbol, action, "the drawdown guard has halted new entries (restart the bot to resume)")
         return None
     # One position per symbol: a buy signal while already long used to open a SECOND entry,
     # doubling exposure while the stop only covered the new half. Check the exchange too, in
     # case the local state was cleared.
     if current_positions.get(symbol) or _exchange_has_position(symbol):
         logger.info(f"[RiskGuard] Position already open on {symbol}, skipping {action} signal (no pyramiding/flip)")
+        _alert_signal_skipped(symbol, action, f"a position is already open on {symbol}")
         return None
     open_trade_count = sum(1 for p in current_positions.values() if p)
     if open_trade_count >= MAX_CONCURRENT_TRADES:
         logger.info(f"[RiskGuard] Max concurrent trades ({MAX_CONCURRENT_TRADES}) reached, skipping {action} signal for {symbol}")
+        _alert_signal_skipped(symbol, action, f"the maximum of {MAX_CONCURRENT_TRADES} open trades is reached")
         return None
     # place_enhanced_order sizes the trade from risk_per_trade and the stop that will really be
     # placed, and atomically attaches that stop (or flattens on failure).
@@ -538,6 +553,7 @@ def _enter_position(symbol, action, trade_id, max_leverage=None):
     )
     if not details:
         logger.error(f"❌ [Order] Failed to place {action} order for {symbol}")
+        _alert_signal_skipped(symbol, action, getattr(order_manager, "last_skip_reason", None) or "order placement failed (see the log)")
         return None
     details['strategy'] = STRATEGY
     current_positions[symbol] = {
@@ -593,6 +609,59 @@ def _trend_step(symbol, now_ms):
         return
     logger.info(f"[Trend] {symbol} breakout signal: {action.upper()}")
     _enter_position(symbol, action, trade_id=int(row["close_time"]), max_leverage=TREND_PARAMS.max_leverage)
+
+
+def _daily_summary_text():
+    """One-message status: balance, open positions, realized PnL, guard, next trigger levels."""
+    lines = [f"📊 Daily summary ({'testnet' if IS_TESTNET else 'LIVE'}) - {datetime.now():%Y-%m-%d %H:%M}"]
+    try:
+        acct = client.account(recvWindow=10000)
+        usdt = next(a for a in acct["assets"] if a["asset"] == "USDT")
+        lines.append(f"Balance {float(usdt['walletBalance']):.2f} USDT · available {float(usdt['availableBalance']):.2f}")
+        open_pos = [p for p in acct.get("positions", []) if float(p.get("positionAmt", 0)) != 0]
+    except Exception as e:
+        lines.append(f"Balance: unavailable ({type(e).__name__})")
+        open_pos = None
+    if open_pos is not None:
+        if not open_pos:
+            lines.append("Open positions: none")
+        for p in open_pos:
+            amt = float(p["positionAmt"])
+            stop = ts_manager.stops.get(p["symbol"]) if ts_manager else None
+            stop_txt = f" · stop {stop.stop_loss_price:g}" if stop and stop.active else " · ⚠️ no tracked stop"
+            lines.append(f"{'LONG' if amt > 0 else 'SHORT'} {p['symbol']} {abs(amt):g} @ {float(p['entryPrice']):g}"
+                         f" · unrealized {float(p['unrealizedProfit']):+.2f}{stop_txt}")
+    guard = "HALTED" if risk_state["trading_halted"] else "armed"
+    lines.append(f"Realized since bot start {risk_state['cumulative_pnl']:+.2f} USDT · drawdown guard {guard} "
+                 f"(halts at -{MAX_DRAWDOWN:.2f})")
+    if TREND_MODE:
+        for symbol in SYMBOLS:
+            row = trend_runner.last_row.get(symbol)
+            if row is None or current_positions.get(symbol):
+                continue
+            close, ema = float(row["close"]), float(row["ema"])
+            if close > ema:
+                lines.append(f"{symbol}: uptrend · LONG if a {TREND_PARAMS.timeframe} close > {float(row['don_hi']):g} "
+                             f"({(float(row['don_hi']) / close - 1) * 100:+.1f}%)")
+            else:
+                lines.append(f"{symbol}: downtrend · SHORT if a {TREND_PARAMS.timeframe} close < {float(row['don_lo']):g} "
+                             f"({(float(row['don_lo']) / close - 1) * 100:+.1f}%)")
+    return "\n".join(lines)
+
+
+async def daily_summary_loop():
+    """Send the daily summary at DAILY_SUMMARY_HOUR (local time) every day."""
+    while True:
+        now = datetime.now()
+        target = now.replace(hour=DAILY_SUMMARY_HOUR, minute=0, second=0, microsecond=0)
+        if target <= now:
+            target += pd.Timedelta(days=1)
+        await asyncio.sleep((target - now).total_seconds())
+        try:
+            send_telegram_alert(_daily_summary_text())
+        except Exception as e:
+            logger.error(f"❌ [DailySummary] Failed: {e}")
+        await asyncio.sleep(60)
 
 
 async def trend_strategy_loop():
@@ -1029,6 +1098,7 @@ def run_bot():
         loop.run_until_complete(_create_and_register_task(fetch_price_data_fallback()))
         if TREND_MODE:
             loop.run_until_complete(_create_and_register_task(trend_strategy_loop()))
+        loop.run_until_complete(_create_and_register_task(daily_summary_loop()))
         # Run main; main itself is an endless loop until cancelled
         loop.run_until_complete(main())
     except KeyboardInterrupt:
