@@ -290,9 +290,11 @@ class EnhancedOrderManager:
     def place_enhanced_order(self, action, symbol, capital, leverage, trade_id,
                               risk_per_trade=DEFAULT_RISK_PER_TRADE, max_leverage=None):
         global ts_manager
+        self.last_skip_reason = None
         try:
             if crash_protector.is_in_cooldown(symbol):
                 logger.warning(f"[EnhancedOrderManager] {symbol} is in post-crash cooldown, skipping new entry")
+                self.last_skip_reason = "post-crash cooldown (30 min)"
                 return None
 
             atr = get_current_atr(self.client, symbol)
@@ -301,6 +303,7 @@ class EnhancedOrderManager:
             price = self.get_current_price(symbol)
             if not price:
                 logger.error(f"[EnhancedOrderManager] Failed to get current price for {symbol}")
+                self.last_skip_reason = "could not get the current price"
                 return None
 
             rules = get_exchange_precision(self.client, symbol)
@@ -315,6 +318,7 @@ class EnhancedOrderManager:
                 stop_price = ts_manager.stop_price_for(symbol, position_type, price)
                 if not stop_price:
                     logger.error(f"[EnhancedOrderManager] No stop price for {symbol}, skipping entry")
+                    self.last_skip_reason = "could not compute the stop price"
                     return None
                 stop_distance = abs(price - stop_price)
             else:
@@ -328,14 +332,27 @@ class EnhancedOrderManager:
                 qty_precision=rules['qty_precision'],
                 min_qty=rules['min_qty']
             )
+            risk_usdt = capital * risk_per_trade
             if quantity <= 0:
                 logger.error(f"[EnhancedOrderManager] Risk-based sizing produced no valid quantity for {symbol} (capital={capital}, price={price})")
+                self.last_skip_reason = (
+                    f"position too small - risking {risk_usdt:.2f} USDT with a stop {stop_distance:g} away gives "
+                    f"{risk_usdt / stop_distance:.6f} {symbol.replace('USDT', '')}, below Binance's minimum of {rules['min_qty']:g}")
+                return None
+            min_notional = rules.get('min_notional') or 0
+            if quantity * price < min_notional:
+                logger.error(f"[EnhancedOrderManager] Order {quantity} {symbol} = {quantity * price:.2f} USDT is below the "
+                             f"exchange minimum notional {min_notional} - skipping entry")
+                self.last_skip_reason = (
+                    f"order {quantity * price:.2f} USDT is below Binance's minimum of {min_notional:g} USDT "
+                    f"(capital {capital:g} USDT at {risk_per_trade:.0%} risk is too small for {symbol})")
                 return None
 
             price = format_price(self.client, symbol, price)
 
             if not self.check_margin(symbol, quantity, price, leverage):
                 logger.error(f"[EnhancedOrderManager] Cancellation - margin problem for {symbol}")
+                self.last_skip_reason = f"not enough available margin for {quantity} {symbol}"
                 return None
 
             side = 'BUY' if action == 'buy' else 'SELL'
@@ -381,6 +398,7 @@ class EnhancedOrderManager:
             if not stop_id:
                 logger.error(f"[EnhancedOrderManager] Failed to attach protective stop for {symbol} - flattening position immediately")
                 close_position_market(self.client, symbol)
+                self.last_skip_reason = "the protective stop could not be placed - position was closed immediately"
                 return None
 
             order_data['is_trailing'] = True
@@ -389,6 +407,7 @@ class EnhancedOrderManager:
             return order_data
         except BinanceAPIException as e:
             logger.error(f"[EnhancedOrderManager] Failed to place {action} order for {symbol}: {e}")
+            self.last_skip_reason = f"Binance rejected the order ({getattr(e, 'error_message', None) or e})"
             return None
 
     def close_open_position(self, symbol):

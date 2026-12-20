@@ -25,7 +25,8 @@ def get_exchange_precision(client, symbol):
             'qty_step': float(filters['LOT_SIZE']['stepSize']),
             'min_qty': float(filters['LOT_SIZE']['minQty']),
             'price_precision': symbol_info.get('pricePrecision', 4),
-            'qty_precision': symbol_info.get('quantityPrecision', 0)
+            'qty_precision': symbol_info.get('quantityPrecision', 0),
+            'min_notional': float((filters.get('MIN_NOTIONAL') or {}).get('notional', 0) or 0)
         }
     except Exception as e:
         logger.error(f"Error getting precision for {symbol}: {e}")
