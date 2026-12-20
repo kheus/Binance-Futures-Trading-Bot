@@ -46,3 +46,9 @@ logging:
   file: "trading_bot.log"
   max_size: 10  # MB
   backup_count: 5
+
+# Telegram alerts (crash, drawdown guard, failed stop or close...). Create a bot with @BotFather,
+# paste its token here, send it any message, then fill chat_id. Keep this file private.
+telegram:
+  token: ""
+  chat_id: ""
