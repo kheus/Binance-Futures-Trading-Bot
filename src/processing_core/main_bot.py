@@ -167,6 +167,22 @@ except Exception as e:
     logger.error(f"❌ [Binance Client] Failed to initialize client: {e}")
     raise
 
+def _apply_exchange_leverage():
+    """Set the configured leverage on Binance for every symbol. The strategy already caps
+    notional at max_leverage x capital; a matching exchange leverage makes Binance itself reject
+    anything bigger (sizing bug, bad price), independently of this code, and moves the
+    liquidation price far from the stop."""
+    for symbol in SYMBOLS:
+        try:
+            r = client.change_leverage(symbol=symbol, leverage=int(LEVERAGE), recvWindow=10000)
+            logger.info(f"[Leverage] {symbol} exchange leverage set to {r.get('leverage')}x")
+        except Exception as e:
+            logger.error(f"❌ [Leverage] Could not set {symbol} leverage to {LEVERAGE}x: {e}")
+            send_telegram_alert(f"⚠️ Could not set {symbol} leverage to {LEVERAGE}x on Binance: {e}")
+
+
+_apply_exchange_leverage()
+
 # Initialize trailing stop manager and order manager
 # Tables must exist before the restore/sync below reads them (on a fresh database these ran
 # before main() created the schema and failed).
@@ -521,6 +537,22 @@ async def trailing_stop_updater():
             send_telegram_alert(f"Error in trailing stop updater: {str(e)}")
             await asyncio.sleep(TRAILING_UPDATE_INTERVAL)
 
+def _sizing_capital():
+    """Capital the next trade is sized on: the configured capital, or the real account equity
+    (wallet + unrealized PnL) if that is lower - so risk per trade shrinks after losses and a
+    config capital larger than the deposit can't oversize trades. None if unreadable."""
+    try:
+        acct = client.account(recvWindow=10000)
+        usdt = next(a for a in acct["assets"] if a["asset"] == "USDT")
+        equity = float(usdt["marginBalance"])
+    except Exception as e:
+        logger.error(f"❌ [Sizing] Could not read the account balance: {e}")
+        return None
+    if equity < CAPITAL:
+        logger.info(f"[Sizing] Account equity {equity:.2f} < configured capital {CAPITAL} - sizing on {equity:.2f}")
+    return min(float(CAPITAL), equity)
+
+
 def _alert_signal_skipped(symbol, action, reason):
     side = "LONG" if action == "buy" else "SHORT"
     send_telegram_alert(f"⚠️ Signal {side} {symbol} not executed: {reason}")
@@ -545,10 +577,14 @@ def _enter_position(symbol, action, trade_id, max_leverage=None):
         logger.info(f"[RiskGuard] Max concurrent trades ({MAX_CONCURRENT_TRADES}) reached, skipping {action} signal for {symbol}")
         _alert_signal_skipped(symbol, action, f"the maximum of {MAX_CONCURRENT_TRADES} open trades is reached")
         return None
+    sizing_capital = _sizing_capital()
+    if sizing_capital is None:
+        _alert_signal_skipped(symbol, action, "the account balance could not be read, so the position could not be sized")
+        return None
     # place_enhanced_order sizes the trade from risk_per_trade and the stop that will really be
     # placed, and atomically attaches that stop (or flattens on failure).
     details = order_manager.place_enhanced_order(
-        action, symbol, CAPITAL, LEVERAGE, trade_id=str(trade_id),
+        action, symbol, sizing_capital, LEVERAGE, trade_id=str(trade_id),
         risk_per_trade=RISK_PER_TRADE, max_leverage=max_leverage
     )
     if not details:
@@ -675,6 +711,34 @@ async def trend_strategy_loop():
         await asyncio.sleep(TREND_POLL_SECONDS)
 
 
+STOP_FAIL_BUFFER = 0.005  # price this far beyond the stop with the position still open = stop failed
+
+
+def _check_stop_failed(symbol, last_price):
+    """Safety net: if the price is clearly beyond the tracked stop and the position is still open
+    on the exchange, the exchange stop did not fill (rejected, cancelled, missed) - close at market."""
+    if not current_positions.get(symbol) or ts_manager is None:
+        return
+    stop = ts_manager.stops.get(symbol)
+    if not stop or not stop.active or not stop.stop_loss_price:
+        return
+    level = float(stop.stop_loss_price)
+    if _is_long(stop.position_type):
+        breached = last_price < level * (1 - STOP_FAIL_BUFFER)
+    else:
+        breached = last_price > level * (1 + STOP_FAIL_BUFFER)
+    if not breached or not _exchange_has_position(symbol):
+        return
+    logger.critical(f"[StopGuard] {symbol} price {last_price} is beyond the stop {level} but the position is still open - closing at market")
+    closed = order_manager.close_open_position(symbol)
+    if closed:
+        _close_tracked_position(symbol, float(closed["price"]), source="StopGuard")
+        send_telegram_alert(f"🚨 Stop at {level} on {symbol} did not fill - position closed at market ({closed['price']})")
+    else:
+        send_telegram_alert(f"🚨 {symbol}: price {last_price} is beyond the stop {level}, position still open and the "
+                            f"market close failed - check the position manually NOW")
+
+
 async def fetch_price_data_fallback():
     while True:
         try:
@@ -700,15 +764,14 @@ async def fetch_price_data_fallback():
 
                     last_close = float(candle_df["close"].iloc[-1])
                     if crash_protector.check_market_crash(symbol, last_close):
-                        logger.critical(f"[CrashProtector] Fast adverse move detected for {symbol} at {last_close}")
-                        send_telegram_alert(f"⚠️ CRASH DETECTED for {symbol} at {last_close} - flattening any open position and pausing new entries")
-                        if current_positions.get(symbol):
-                            closed = order_manager.close_open_position(symbol)
-                            if closed:
-                                _close_tracked_position(symbol, float(closed["price"]), source="CrashProtector")
-                            else:
-                                logger.critical(f"[CrashProtector] Failed to flatten {symbol} - protective stop left in place")
-                                send_telegram_alert(f"🚨 Crash close failed for {symbol} - check the position manually")
+                        # Open positions are NOT closed here: their stop rests on Binance and fills
+                        # at the stop price, while a market close in the middle of a crash sells at
+                        # the worst moment (and would cut a short that is winning). Only new entries
+                        # are paused; _check_stop_failed below catches a stop that did not fill.
+                        logger.critical(f"[CrashProtector] Fast drop detected for {symbol} at {last_close} - pausing new entries")
+                        send_telegram_alert(f"⚠️ Fast drop on {symbol} (5%+ in 5 min) at {last_close} - new entries paused 30 min; "
+                                            f"open positions keep their stop on Binance")
+                    _check_stop_failed(symbol, last_close)
                 except Exception as e:
                     logger.error(f"[Price Fetch] Error fetching 1m klines for {symbol}: {e}")
             await asyncio.sleep(PRICE_FETCH_INTERVAL)

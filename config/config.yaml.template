@@ -22,7 +22,7 @@ binance:
     - "ETHUSDT"
   timeframe: "1h"
   capital: 1000.0
-  leverage: 10
+  leverage: 3            # exchange leverage, set on Binance at startup (= strategy.max_leverage)
   risk_per_trade: 0.02        # fraction of capital risked per trade at the stop (backtest 2022-2026: 1% -> +18%/yr, 2% -> +29%/yr)
   max_concurrent_trades: 2   # BTC + ETH can both hold a position (4% total risk at 2% per trade)
   max_drawdown_pct: 0.35      # halt new entries after losing this fraction of capital since start (worst backtest drawdown at 2% risk: ~350 USDT on 1000)
