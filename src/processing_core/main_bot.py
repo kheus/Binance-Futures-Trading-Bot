@@ -10,7 +10,11 @@ from binance.um_futures import UMFutures
 from binance.websocket.um_futures.websocket_client import UMFuturesWebsocketClient
 from confluent_kafka import Consumer
 from src.data_ingestion.data_formatter import format_candle
-from src.processing_core.lstm_model import train_or_load_model
+def train_or_load_model(*args, **kwargs):
+    """Legacy LSTM strategy only. TensorFlow is imported on first use, so the trend strategy runs
+    without it (it is heavy, and absent from requirements-server.txt)."""
+    from src.processing_core.lstm_model import train_or_load_model as _train_or_load
+    return _train_or_load(*args, **kwargs)
 ## from src.processing_core.signal_generator import DataPreprocessor, check_signal,
 from src.trade_execution.order_manager import init_trailing_stop_manager, EnhancedOrderManager, crash_protector
 from src.trade_execution.sync_orders import get_current_atr, get_current_adx, sync_binance_trades_with_postgres

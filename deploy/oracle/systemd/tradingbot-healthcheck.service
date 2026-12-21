@@ -1,0 +1,9 @@
+[Unit]
+Description=Trading bot - health check (Telegram alert if a part is down or the bot is silent)
+
+[Service]
+Type=oneshot
+User=@APP_USER@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=/etc/tradingbot/bot.env
+ExecStart=@APP_DIR@/.venv/bin/python scripts/healthcheck.py

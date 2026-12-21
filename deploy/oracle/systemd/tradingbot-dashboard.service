@@ -1,0 +1,14 @@
+[Unit]
+Description=Trading bot - read-only dashboard on 127.0.0.1:8050 (reach it through an SSH tunnel)
+After=postgresql.service network-online.target
+
+[Service]
+User=@APP_USER@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=/etc/tradingbot/bot.env
+ExecStart=@APP_DIR@/.venv/bin/python -u -m src.dashboard.app
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

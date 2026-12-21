@@ -1,0 +1,17 @@
+[Unit]
+Description=Trading bot - price producer (Binance 1m candles -> Kafka)
+After=kafka.service network-online.target
+Requires=kafka.service
+StartLimitIntervalSec=900
+StartLimitBurst=10
+
+[Service]
+User=@APP_USER@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=/etc/tradingbot/bot.env
+ExecStart=@APP_DIR@/.venv/bin/python -u src/data_ingestion/kafka_consumer.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

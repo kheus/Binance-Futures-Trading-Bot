@@ -19,12 +19,14 @@ with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
     config = yaml.safe_load(f)
 
 DB_CONFIG = config["database"]["postgresql"]
-HOST = DB_CONFIG["host"]
+# Environment variables override db_config.yaml (used on the server, where the password lives in a
+# root-readable environment file instead of a file tracked by git).
+HOST = os.getenv("DB_HOST") or DB_CONFIG["host"]
 # BOT_DB_NAME lets a testnet run use its own database, so it never touches live trade history.
 DBNAME = os.getenv("BOT_DB_NAME") or DB_CONFIG["database"]
-USER = DB_CONFIG["user"]
-PASSWORD = DB_CONFIG["password"]
-PORT = DB_CONFIG.get("port", 5432)
+USER = os.getenv("DB_USER") or DB_CONFIG["user"]
+PASSWORD = os.getenv("DB_PASSWORD") or DB_CONFIG["password"]
+PORT = int(os.getenv("DB_PORT") or DB_CONFIG.get("port", 5432))
 
 # Initialize connection pool
 try:
