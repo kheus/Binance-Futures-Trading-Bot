@@ -21,6 +21,7 @@ from src.monitoring.metrics import record_trade_metric
 from src.monitoring.alerting import send_telegram_alert
 from src.performance.tracker import performance_tracker_loop, evaluate_signals
 from src.processing_core.indicators import calculate_indicators
+from src.risk.drawdown_guard import DrawdownGuard, GuardUnavailable
 from src.trade_execution.trend_breakout import TrendParams, TrendRunner, entry_signal, trailed_stop
 from src.trade_execution.ultra_aggressive_trailing import format_price
 import sys
@@ -126,8 +127,13 @@ METRICS_UPDATE_INTERVAL = 300  # 5 minutes
 TRAILING_UPDATE_INTERVAL = binance_config.get("trailing_update_interval", 10)  # Default to 10 seconds
 PRICE_FETCH_INTERVAL = 60  # Fetch 1-minute candles every 60 seconds
 MAX_CONCURRENT_TRADES = binance_config.get("max_concurrent_trades", 1)  # Limite de trades simultanés
-MAX_DRAWDOWN = binance_config.get("max_drawdown_pct", 0.05) * CAPITAL  # halt new entries past this loss
 RISK_PER_TRADE = binance_config.get("risk_per_trade", 0.01)  # fraction of capital risked per trade
+# Two-tier drawdown guard (src/risk/drawdown_guard.py), measured from the equity peak and stored
+# in PostgreSQL: risk drops to REDUCED_RISK past DRAWDOWN_REDUCE, entries halt past DRAWDOWN_HALT.
+DRAWDOWN_REDUCE = binance_config.get("drawdown_reduce_pct", 0.20)
+REDUCED_RISK = binance_config.get("reduced_risk_per_trade", 0.01)
+DRAWDOWN_HALT = binance_config.get("max_drawdown_pct", 0.35)
+GUARD_CHECK_SECONDS = 300
 
 # Strategy selection. "trend_breakout" (default) = 4h EMA200 regime + Donchian breakout with
 # ATR stops (src/trade_execution/trend_breakout.py). "lstm" = the legacy LSTM/indicator
@@ -140,16 +146,22 @@ TREND_POLL_SECONDS = 30
 TREND_MAX_ENTRY_DELAY_MS = 15 * 60 * 1000  # never enter on a bar that closed longer ago
 DAILY_SUMMARY_HOUR = int((config.get("telegram") or {}).get("daily_summary_hour", 8))  # local time
 
-# Shared risk state, updated whenever a position closes (see _record_realized_pnl below).
-# Once cumulative realized losses exceed MAX_DRAWDOWN, new entries are blocked until restart.
-risk_state = {"cumulative_pnl": 0.0, "trading_halted": False}
+# Realized PnL since this process started - information only (alerts, daily summary). The
+# drawdown guard itself is persistent and lives in drawdown_guard (see _refresh_guard).
+risk_state = {"cumulative_pnl": 0.0}
 
 def _record_realized_pnl(pnl):
     risk_state["cumulative_pnl"] += pnl
-    if not risk_state["trading_halted"] and risk_state["cumulative_pnl"] <= -MAX_DRAWDOWN:
-        risk_state["trading_halted"] = True
-        logger.critical(f"[RiskGuard] Max drawdown breached (cumulative PNL={risk_state['cumulative_pnl']:.2f} <= -{MAX_DRAWDOWN:.2f}). Halting new entries.")
-        send_telegram_alert(f"🚨 Max drawdown breached (cumulative PNL={risk_state['cumulative_pnl']:.2f}). New entries halted - restart the bot to resume.")
+    _refresh_guard()
+
+
+def _refresh_guard():
+    try:
+        drawdown_guard.refresh()
+    except GuardUnavailable as e:
+        logger.error(f"❌ [DrawdownGuard] Check failed: {e}")
+    except NameError:
+        pass  # guard not created yet (startup sync)
 
 # Websocket host must match the REST network: a testnet listen key is unknown on the live
 # stream host (and vice versa), so the user-data stream silently never delivers fills.
@@ -187,6 +199,13 @@ _apply_exchange_leverage()
 # Tables must exist before the restore/sync below reads them (on a fresh database these ran
 # before main() created the schema and failed).
 create_tables()
+drawdown_guard = DrawdownGuard(client, CAPITAL, RISK_PER_TRADE, execute_query, alert=send_telegram_alert,
+                               reduce_at=DRAWDOWN_REDUCE, reduced_risk=REDUCED_RISK, halt_at=DRAWDOWN_HALT)
+try:
+    drawdown_guard.refresh()
+    logger.info(f"[DrawdownGuard] {drawdown_guard.summary()}")
+except GuardUnavailable as e:
+    logger.error(f"❌ [DrawdownGuard] Initial check failed (entries blocked until it succeeds): {e}")
 if TREND_MODE:
     trend_runner = TrendRunner(client, TREND_PARAMS)
     # The strategy owns the stop: ATR-based level, no fixed take-profit, trailed once per
@@ -286,7 +305,8 @@ def _close_tracked_position(symbol, exit_price, source):
     send_telegram_alert(
         f"{'✅' if pnl >= 0 else '❌'} Closed {side} {symbol}: entry {float(position['price']):g} → exit {float(exit_price):g}\n"
         f"PnL {pnl:+.2f} USDT ({pnl / CAPITAL * 100:+.1f}% of capital)\n"
-        f"Realized since bot start: {risk_state['cumulative_pnl']:+.2f} USDT"
+        f"Realized since bot start: {risk_state['cumulative_pnl']:+.2f} USDT\n"
+        f"{drawdown_guard.summary()}"
     )
     return pnl
 
@@ -537,22 +557,6 @@ async def trailing_stop_updater():
             send_telegram_alert(f"Error in trailing stop updater: {str(e)}")
             await asyncio.sleep(TRAILING_UPDATE_INTERVAL)
 
-def _sizing_capital():
-    """Capital the next trade is sized on: the configured capital, or the real account equity
-    (wallet + unrealized PnL) if that is lower - so risk per trade shrinks after losses and a
-    config capital larger than the deposit can't oversize trades. None if unreadable."""
-    try:
-        acct = client.account(recvWindow=10000)
-        usdt = next(a for a in acct["assets"] if a["asset"] == "USDT")
-        equity = float(usdt["marginBalance"])
-    except Exception as e:
-        logger.error(f"❌ [Sizing] Could not read the account balance: {e}")
-        return None
-    if equity < CAPITAL:
-        logger.info(f"[Sizing] Account equity {equity:.2f} < configured capital {CAPITAL} - sizing on {equity:.2f}")
-    return min(float(CAPITAL), equity)
-
-
 def _alert_signal_skipped(symbol, action, reason):
     side = "LONG" if action == "buy" else "SHORT"
     send_telegram_alert(f"⚠️ Signal {side} {symbol} not executed: {reason}")
@@ -561,10 +565,6 @@ def _alert_signal_skipped(symbol, action, reason):
 def _enter_position(symbol, action, trade_id, max_leverage=None):
     """Risk-checked market entry with an attached protective stop. Returns the order details
     (also tracked in current_positions and the DB) or None when skipped or failed."""
-    if risk_state["trading_halted"]:
-        logger.warning(f"[RiskGuard] Trading halted (max drawdown breached), skipping {action} signal for {symbol}")
-        _alert_signal_skipped(symbol, action, "the drawdown guard has halted new entries (restart the bot to resume)")
-        return None
     # One position per symbol: a buy signal while already long used to open a SECOND entry,
     # doubling exposure while the stop only covered the new half. Check the exchange too, in
     # case the local state was cleared.
@@ -577,15 +577,18 @@ def _enter_position(symbol, action, trade_id, max_leverage=None):
         logger.info(f"[RiskGuard] Max concurrent trades ({MAX_CONCURRENT_TRADES}) reached, skipping {action} signal for {symbol}")
         _alert_signal_skipped(symbol, action, f"the maximum of {MAX_CONCURRENT_TRADES} open trades is reached")
         return None
-    sizing_capital = _sizing_capital()
-    if sizing_capital is None:
-        _alert_signal_skipped(symbol, action, "the account balance could not be read, so the position could not be sized")
+    # Risk per trade and the capital it applies to come from the drawdown guard: normal or
+    # reduced risk by tier, sized on min(configured capital, bot equity, account equity).
+    risk, sizing_capital = drawdown_guard.entry_terms()
+    if risk is None:
+        logger.warning(f"[RiskGuard] {action} signal for {symbol} not taken: {sizing_capital}")
+        _alert_signal_skipped(symbol, action, sizing_capital)
         return None
     # place_enhanced_order sizes the trade from risk_per_trade and the stop that will really be
     # placed, and atomically attaches that stop (or flattens on failure).
     details = order_manager.place_enhanced_order(
         action, symbol, sizing_capital, LEVERAGE, trade_id=str(trade_id),
-        risk_per_trade=RISK_PER_TRADE, max_leverage=max_leverage
+        risk_per_trade=risk, max_leverage=max_leverage
     )
     if not details:
         logger.error(f"❌ [Order] Failed to place {action} order for {symbol}")
@@ -667,9 +670,9 @@ def _daily_summary_text():
             stop_txt = f" · stop {stop.stop_loss_price:g}" if stop and stop.active else " · ⚠️ no tracked stop"
             lines.append(f"{'LONG' if amt > 0 else 'SHORT'} {p['symbol']} {abs(amt):g} @ {float(p['entryPrice']):g}"
                          f" · unrealized {float(p['unrealizedProfit']):+.2f}{stop_txt}")
-    guard = "HALTED" if risk_state["trading_halted"] else "armed"
-    lines.append(f"Realized since bot start {risk_state['cumulative_pnl']:+.2f} USDT · drawdown guard {guard} "
-                 f"(halts at -{MAX_DRAWDOWN:.2f})")
+    _refresh_guard()
+    lines.append(f"Realized since bot start {risk_state['cumulative_pnl']:+.2f} USDT")
+    lines.append(drawdown_guard.summary())
     if TREND_MODE:
         for symbol in SYMBOLS:
             row = trend_runner.last_row.get(symbol)
@@ -683,6 +686,13 @@ def _daily_summary_text():
                 lines.append(f"{symbol}: downtrend · SHORT if a {TREND_PARAMS.timeframe} close < {float(row['don_lo']):g} "
                              f"({(float(row['don_lo']) / close - 1) * 100:+.1f}%)")
     return "\n".join(lines)
+
+
+async def drawdown_guard_loop():
+    """Re-evaluate the guard every few minutes: open losses, deposits, a manual resume."""
+    while True:
+        await asyncio.sleep(GUARD_CHECK_SECONDS)
+        _refresh_guard()
 
 
 async def daily_summary_loop():
@@ -1162,6 +1172,7 @@ def run_bot():
         if TREND_MODE:
             loop.run_until_complete(_create_and_register_task(trend_strategy_loop()))
         loop.run_until_complete(_create_and_register_task(daily_summary_loop()))
+        loop.run_until_complete(_create_and_register_task(drawdown_guard_loop()))
         # Run main; main itself is an endless loop until cancelled
         loop.run_until_complete(main())
     except KeyboardInterrupt:
