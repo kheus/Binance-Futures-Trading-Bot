@@ -1,0 +1,20 @@
+[Unit]
+Description=Trading bot - strategy, orders and stops
+After=tradingbot-producer.service postgresql.service kafka.service network-online.target
+Wants=tradingbot-producer.service postgresql.service
+StartLimitIntervalSec=1800
+StartLimitBurst=6
+
+[Service]
+User=@APP_USER@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=/etc/tradingbot/bot.env
+ExecStart=@APP_DIR@/.venv/bin/python -u src/processing_core/main_bot.py
+# The bot shuts down cleanly on SIGINT/SIGTERM. Positions keep their stop on Binance while it is down.
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -26,6 +26,7 @@ dashboard shows everything it does.
 - [Installation](#installation)
 - [Configuration](#configuration)
 - [Running the bot](#running-the-bot)
+- [Running on a cloud server](#running-on-a-cloud-server)
 - [The dashboard](#the-dashboard)
 - [Going live](#going-live)
 - [Troubleshooting](#troubleshooting)
@@ -269,6 +270,15 @@ The bot's log is in `logs/main_bot.log`.
 
 ---
 
+## Running on a cloud server
+
+To keep the bot running when your PC is off, it can run on a free Oracle Cloud server
+(Always Free, Ubuntu on ARM). [deploy/oracle/README.md](deploy/oracle/README.md) walks through it:
+one install script sets up Kafka, PostgreSQL, TA-Lib and the Python environment, and each part
+runs as a Linux service that restarts on its own. A health check sends a Telegram alert if a part
+stops. Before anything trades, `scripts/check_server.py` checks, read-only, that Binance accepts
+the server's location and that keys, database, Kafka and Telegram work.
+
 ## The dashboard
 
 Open **http://127.0.0.1:8050**. It is read-only (it never places or cancels orders) and only
@@ -331,9 +341,12 @@ cannot show whether it is profitable, which is what the backtest above is for.
 Binance-Futures-Trading-Bot/
 ├── config/
 │   └── config.yaml.template     # copy to config.yaml and fill in
+├── deploy/oracle/               # cloud server: install script, systemd services, guide
 ├── docs/                        # user manual (EN / FR) and images
 ├── scripts/
 │   ├── start_bot.ps1            # starts Kafka, producer, bot and dashboard
+│   ├── check_server.py          # read-only pre-flight check (Binance, keys, DB, Kafka, Telegram)
+│   ├── healthcheck.py           # server: Telegram alert when a service stops
 │   └── backtest_realistic.py    # backtest with funding and slippage, guard simulation
 ├── src/
 │   ├── dashboard/               # read-only web dashboard (Flask + static JS)
