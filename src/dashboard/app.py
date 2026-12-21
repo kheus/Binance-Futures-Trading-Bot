@@ -80,7 +80,7 @@ EVENTS = [
     (re.compile(r"Trade executed"), "entry"),
     (re.compile(r"Position closed"), "exit"),
     (re.compile(r"stop trailed to"), "trail"),
-    (re.compile(r"\[RiskGuard\]"), "risk"),
+    (re.compile(r"\[RiskGuard\]|\[DrawdownGuard\]"), "risk"),
     (re.compile(r"CrashProtector|CRASH"), "crash"),
     (re.compile(r"Emergency|flattening|flattened"), "emergency"),
     (re.compile(r"\[Strategy\] trend_breakout"), "start"),
@@ -169,6 +169,22 @@ def account_snapshot():
     }
 
 
+def guard_snapshot():
+    """Drawdown guard state written by the bot (risk_guard table), or None before its first check."""
+    try:
+        rows = execute_query("SELECT tier, halted, drawdown, peak_equity, bot_equity, halted_at, updated_at "
+                             "FROM risk_guard WHERE id = 1", fetch=True)
+    except Exception:
+        return None
+    if not rows:
+        return None
+    tier, halted, dd, peak, eq, halted_at, upd = rows[0]
+    return {"tier": tier, "halted": bool(halted), "drawdown": _f(dd), "peak": _f(peak), "equity": _f(eq, None),
+            "halted_at": _iso(halted_at), "updated": _iso(upd),
+            "reduce_at": BINANCE.get("drawdown_reduce_pct", 0.20), "reduced_risk": BINANCE.get("reduced_risk_per_trade", 0.01),
+            "halt_at": BINANCE.get("max_drawdown_pct", 0.35), "risk": BINANCE.get("risk_per_trade", 0.01)}
+
+
 def health(log):
     kafka = False
     try:
@@ -184,7 +200,8 @@ def health(log):
     except Exception:
         pass
     return {"kafka": kafka, "candles": candles, "bot_last_log": log["last_line"],
-            "last_eval": log["last_eval"], "last_start": log["last_start"], "halted": log["halted"]}
+            "last_eval": log["last_eval"], "last_start": log["last_start"],
+            "halted": bool((cached("guard", 10, guard_snapshot) or {}).get("halted"))}
 
 
 def trades_snapshot():
@@ -268,6 +285,7 @@ def api_overview():
         },
         "account": account, "account_error": account_error,
         "health": health(log),
+        "guard": cached("guard", 10, guard_snapshot),
         "events": log["events"], "problems": log["problems"],
     })
 

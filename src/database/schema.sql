@@ -149,3 +149,29 @@ WHERE entry_price IS NULL;
 
 -- Index supplémentaires si nécessaire
 CREATE INDEX IF NOT EXISTS idx_signals_evaluated ON signals(evaluated);
+
+-- Drawdown guard state (src/risk/drawdown_guard.py). One row; survives restarts.
+CREATE TABLE IF NOT EXISTS risk_guard (
+    id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    capital NUMERIC NOT NULL,
+    anchor_bot_equity NUMERIC NOT NULL,
+    anchor_wallet NUMERIC NOT NULL,
+    anchor_time BIGINT NOT NULL,
+    net_transfers NUMERIC NOT NULL DEFAULT 0,
+    last_transfer_time BIGINT NOT NULL,
+    peak_equity NUMERIC NOT NULL,
+    bot_equity NUMERIC,
+    drawdown NUMERIC,
+    tier TEXT NOT NULL DEFAULT 'normal',
+    halted BOOLEAN NOT NULL DEFAULT FALSE,
+    halted_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Guard history: tier changes, halts, manual resumes (with the operator's reason).
+CREATE TABLE IF NOT EXISTS risk_events (
+    id SERIAL PRIMARY KEY,
+    time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    event TEXT NOT NULL,
+    detail TEXT
+);

@@ -93,7 +93,8 @@ function renderAll() {
 
   const problems = [];
   if (o.account_error) problems.push(`Cannot read the Binance account: ${esc(o.account_error)}`);
-  if (o.health.halted) problems.push("Drawdown guard triggered: maximum loss reached, the bot no longer opens positions (restart required).");
+  if (o.health.halted) problems.push(`Drawdown guard triggered: ${fmt((o.guard?.drawdown || 0) * 100, 1)}% below the peak, the bot no longer opens positions. ` +
+    `Open positions keep their stop. Resume after review: <code>python -m src.risk.resume --db ${esc(o.database)} --reason "..."</code>`);
   showBanner(problems.map((p) => `✕ ${p}`).join("<br>"));
 
   renderKpis(); renderHealth(); renderPositions(); renderResults(); renderFeeds();
@@ -110,11 +111,21 @@ function renderKpis() {
   const mine = closedSorted(state.trades.filter((t) => t.strategy === c.strategy));
   const all = closedSorted(state.trades);
   const st = statsOf(mine);
-  // Drawdown guard: the bot counts realized PnL since its last start.
-  const since = o.health.last_start ? new Date(o.health.last_start) : null;
-  const sinceStart = all.filter((t) => !since || new Date(t.closed || t.opened) >= since).reduce((s, t) => s + t.pnl, 0);
-  const limit = c.capital * c.max_drawdown_pct;
-  const used = Math.min(1, Math.max(0, -sinceStart) / limit);
+  // Drawdown guard (persistent, from the equity peak): tier, distance to the next threshold.
+  const g = o.guard;
+  let guardKpi;
+  if (!g) {
+    guardKpi = kpi("Drawdown guard", "–", "not evaluated yet (starts with the bot)");
+  } else {
+    const dd = g.drawdown || 0, used = Math.min(1, dd / g.halt_at);
+    const tierTxt = g.halted ? "HALTED" : g.tier === "reduced" ? `reduced · ${fmt(g.reduced_risk * 100, 1)}% risk` : `normal · ${fmt(g.risk * 100, 1)}% risk`;
+    const next = g.halted ? "resume command required"
+      : g.tier === "reduced" ? `halts at −${fmt(g.halt_at * 100, 0)}% (${fmt((g.halt_at - dd) * g.peak)} USDT away) · back to ${fmt(g.risk * 100, 1)}% under −${fmt(g.reduce_at * 100, 0)}%`
+      : `${fmt(g.reduced_risk * 100, 1)}% risk at −${fmt(g.reduce_at * 100, 0)}% (${fmt((g.reduce_at - dd) * g.peak)} USDT away) · halts at −${fmt(g.halt_at * 100, 0)}%`;
+    guardKpi = kpi("Drawdown guard", `${dd > 0.0005 ? "−" : ""}${fmt(dd * 100, 1)}% <small class="muted">${tierTxt}</small>`,
+      `from peak ${fmt(g.peak)} USDT · ${next}`, g.halted ? "loss" : "",
+      `<div class="meter" role="meter" aria-valuenow="${Math.round(used * 100)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${used * 100}%"></span></div>`);
+  }
   const openRisk = (a.positions || []).reduce((s, p) => s + Math.min(0, p.pnl_at_stop ?? 0), 0);
 
   $("kpis").innerHTML = [
@@ -123,9 +134,7 @@ function renderKpis() {
     kpi("Realized PnL", signed(st.total), `${STRAT_LABEL[c.strategy] || c.strategy} · all: ${signed(statsOf(all).total)}`, pnlClass(st.total)),
     kpi("Closed trades", `${st.n}`, st.winRate === null ? "none yet" : `${fmt(st.winRate * 100, 0)}% winners`),
     kpi("Open risk", `${fmt(-openRisk)} <small class="muted">USDT</small>`, "loss if every stop is hit"),
-    kpi("Drawdown guard", `${fmt(Math.max(0, -sinceStart))} / ${fmt(limit, 0)}`,
-      `realized losses since bot start · halts at ${fmt(c.max_drawdown_pct * 100, 0)}%`, "",
-      `<div class="meter" role="meter" aria-valuenow="${Math.round(used * 100)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${used * 100}%"></span></div>`),
+    guardKpi,
   ].join("");
 }
 
@@ -148,7 +157,10 @@ function renderHealth() {
     chip(ageLevel(candleIso, 180, 900), "Candles", `last received ${ago(candleIso)}`),
     chip(ageLevel(h.last_eval, 4.5 * 3600, 9 * 3600), "Strategy", `last evaluation ${ago(h.last_eval)}`),
     next ? `<span class="chip muted">Next 4h candle ${until(next + 1)} (${fmtDate(next + 1)})</span>` : "",
-    chip(h.halted ? "critical" : "good", "Drawdown guard", h.halted ? "triggered" : "armed, not triggered"),
+    (() => { const g = state.overview.guard; if (!g) return chip("warning", "Drawdown guard", "not evaluated yet");
+      return g.halted ? chip("critical", "Drawdown guard", "HALTED - resume command required")
+        : g.tier === "reduced" ? chip("warning", "Drawdown guard", `risk reduced to ${fmt(g.reduced_risk * 100, 1)}%`)
+        : chip("good", "Drawdown guard", `normal, ${fmt(g.risk * 100, 1)}% risk`); })(),
   ].join("");
 }
 

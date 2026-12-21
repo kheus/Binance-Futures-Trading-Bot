@@ -25,7 +25,9 @@ binance:
   leverage: 3            # exchange leverage, set on Binance at startup (= strategy.max_leverage)
   risk_per_trade: 0.02        # fraction of capital risked per trade at the stop (backtest 2022-2026: 1% -> +18%/yr, 2% -> +29%/yr)
   max_concurrent_trades: 2   # BTC + ETH can both hold a position (4% total risk at 2% per trade)
-  max_drawdown_pct: 0.35      # halt new entries after losing this fraction of capital since start (worst backtest drawdown at 2% risk: ~350 USDT on 1000)
+  drawdown_reduce_pct: 0.20   # drawdown from the equity peak at which risk per trade drops to reduced_risk_per_trade
+  reduced_risk_per_trade: 0.01  # risk per trade while the drawdown is beyond drawdown_reduce_pct (back to normal below it)
+  max_drawdown_pct: 0.35      # drawdown from the peak that halts new entries until: python -m src.risk.resume --db <db> --reason "..."
 
 # Trading strategy. "trend_breakout" = 4h trend following (EMA regime + Donchian breakout,
 # ATR stop trailed at each closed bar, no fixed take-profit). "lstm" = legacy LSTM signals
