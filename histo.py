@@ -2,12 +2,15 @@ import ccxt
 import pandas as pd
 import time
 import os
+from dotenv import load_dotenv
+
+load_dotenv()  # clés éventuelles dans .env (ignoré par git)
 
 # Initialiser l'exchange
 exchange = ccxt.binance({
     'enableRateLimit': True,
-    'apiKey': 'REMOVED_SECRET',  # Facultatif
-    'secret': 'REMOVED_SECRET'  # Facultatif
+    'apiKey': os.getenv('BINANCE_DATA_API_KEY', ''),  # Facultatif : les bougies sont publiques
+    'secret': os.getenv('BINANCE_DATA_API_SECRET', '')
 })
 
 # Paramètres

@@ -8,7 +8,7 @@
 
       POSTGRES_USER: postgres
 
-      POSTGRES_PASSWORD: REMOVED_SECRET
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
 
       POSTGRES_DB: trading_bot_db
 

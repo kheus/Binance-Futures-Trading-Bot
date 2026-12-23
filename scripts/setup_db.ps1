@@ -6,15 +6,9 @@ if (-Not (Get-Command $psql -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-# Update db_config.yaml with default credentials matching docker-compose
-@"
-postgresql:
-  host: 'localhost'
-  port: 5432
-  database: 'trading_bot'
-  user: 'postgres'
-  password: 'postgres'
-"@ | Out-File -FilePath config/db_config.yaml -Encoding utf8
+# Database settings: the password goes in .env (DB_PASSWORD), which git ignores
+if (-Not (Test-Path config/db_config.yaml)) { Copy-Item config/db_config.yaml.template config/db_config.yaml }
+if (-Not (Test-Path .env)) { Copy-Item .env.template .env; Write-Host "Set DB_PASSWORD in .env" }
 
 # Create database if it doesn't exist
 try {

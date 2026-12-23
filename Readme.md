@@ -191,8 +191,9 @@ Then fill in `config/config.yaml` (see below).
 
 ## Configuration
 
-All settings are in `config/config.yaml`. This file holds your API keys and database password:
-it is git-ignored and must never be shared.
+All settings are in `config/config.yaml`. This file holds your API keys, and `.env`
+(copy it from `.env.template`) holds the database password in `DB_PASSWORD`. Both are git-ignored
+and must never be shared.
 
 **`binance` section**
 
