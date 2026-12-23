@@ -141,7 +141,7 @@ def close_position_market(client, symbol):
         logger.warning(f"[OrderManager] Emergency-flattened {symbol} ({qty} @ market) - no protective stop could be attached")
         send_telegram_alert(f"⚠️ Emergency close: {symbol} position flattened because a protective stop could not be placed")
         return True
-    except BinanceAPIException as e:
+    except Exception as e:  # network errors too: the caller must know the position is still open
         logger.critical(f"[OrderManager] CRITICAL: failed to emergency-flatten {symbol}: {e}. Manual intervention required!")
         send_telegram_alert(f"🚨 CRITICAL: could not flatten unprotected {symbol} position - check manually NOW: {e}")
         return False
@@ -208,7 +208,7 @@ def _get_fill_price(client, symbol, order, fallback_price, max_checks=3, sleep_s
             avg_price = float(status.get('avgPrice') or 0)
             if avg_price > 0:
                 return avg_price
-        except BinanceAPIException as e:
+        except Exception as e:  # a network error here must not stop the caller from placing the stop
             logger.warning(f"[OrderManager] Could not confirm fill price for {symbol} order {order_id}: {e}")
         time.sleep(sleep_seconds)
     return fallback_price
@@ -258,11 +258,23 @@ def place_scaled_take_profits(client, symbol, entry_price, position_type, quanti
         logger.error(f"[{symbol}] ❌ Failed to place scaled take-profits: {e}")
 
 
+# Binance answers that mean "try again" / "the order may or may not have been executed".
+RETRYABLE_CODES = {-1000, -1001, -1003, -1006, -1007, -1008, -1015, -1016, -1021}
+UNKNOWN_STATUS_CODES = {-1000, -1001, -1006, -1007}
+ORDER_NOT_FOUND = -2013
+
+
 class EnhancedOrderManager:
     def __init__(self, client: UMFutures, symbols):
         self.client = client
         self.symbols = symbols
         self.current_positions = {symbol: None for symbol in symbols}
+        self.reset_attempt()
+
+    def reset_attempt(self):
+        self.last_skip_reason = None
+        self.last_retryable = False   # the last entry failed for a temporary reason
+        self.last_uncertain = False   # ... and its order may be live on the exchange
 
     def get_current_price(self, symbol):
         try:
@@ -290,7 +302,8 @@ class EnhancedOrderManager:
     def place_enhanced_order(self, action, symbol, capital, leverage, trade_id,
                               risk_per_trade=DEFAULT_RISK_PER_TRADE, max_leverage=None):
         global ts_manager
-        self.last_skip_reason = None
+        self.reset_attempt()
+        order = None
         try:
             if crash_protector.is_in_cooldown(symbol):
                 logger.warning(f"[EnhancedOrderManager] {symbol} is in post-crash cooldown, skipping new entry")
@@ -304,10 +317,15 @@ class EnhancedOrderManager:
             if not price:
                 logger.error(f"[EnhancedOrderManager] Failed to get current price for {symbol}")
                 self.last_skip_reason = "could not get the current price"
+                self.last_retryable = True
                 return None
 
             rules = get_exchange_precision(self.client, symbol)
             logger.info(f"[EnhancedOrderManager] Precision rules for {symbol}: {rules}")
+            if 'min_notional' not in rules:  # get_exchange_precision's defaults: Binance was unreadable
+                self.last_skip_reason = "could not read Binance's order size rules"
+                self.last_retryable = True
+                return None
 
             if ts_manager is None:
                 ts_manager = init_trailing_stop_manager(self.client)
@@ -319,6 +337,7 @@ class EnhancedOrderManager:
                 if not stop_price:
                     logger.error(f"[EnhancedOrderManager] No stop price for {symbol}, skipping entry")
                     self.last_skip_reason = "could not compute the stop price"
+                    self.last_retryable = True
                     return None
                 stop_distance = abs(price - stop_price)
             else:
@@ -352,11 +371,14 @@ class EnhancedOrderManager:
 
             if not self.check_margin(symbol, quantity, price, leverage):
                 logger.error(f"[EnhancedOrderManager] Cancellation - margin problem for {symbol}")
-                self.last_skip_reason = f"not enough available margin for {quantity} {symbol}"
+                self.last_skip_reason = f"not enough available margin for {quantity} {symbol} (or account unreadable)"
+                self.last_retryable = True
                 return None
 
             side = 'BUY' if action == 'buy' else 'SELL'
             trade_id = str(trade_id).replace('trade_', '')
+            # From here until Binance answers, the order may exist without us knowing.
+            self.last_retryable = self.last_uncertain = True
             order = self.client.new_order(
                 symbol=symbol,
                 side=side,
@@ -365,50 +387,96 @@ class EnhancedOrderManager:
                 newClientOrderId=f"trade_{trade_id}",
                 recvWindow=10000
             )
-
-            avg_price = _get_fill_price(self.client, symbol, order, fallback_price=price)
-
-            order_data = {
-                'order_id': str(order['orderId']),
-                'symbol': symbol,
-                'side': action,
-                'quantity': quantity,
-                'price': avg_price,
-                'timestamp': int(order.get('updateTime', order.get('transactTime', 0))),
-                'status': order['status'].lower(),
-                'trade_id': trade_id,
-                'pnl': 0.0,
-                'stop_loss': None,
-                'take_profit': None,
-                'is_trailing': False
-            }
-
-            # Atomic protective stop: a filled entry with no attached stop is never left
-            # open - if the stop can't be placed, the position is flattened immediately.
-            stop_id = ts_manager.initialize_trailing_stop(
-                symbol=symbol,
-                entry_price=avg_price,
-                position_type=position_type,
-                quantity=quantity,
-                atr=atr,
-                adx=adx,
-                trade_id=trade_id,
-                leverage=leverage
-            )
-            if not stop_id:
-                logger.error(f"[EnhancedOrderManager] Failed to attach protective stop for {symbol} - flattening position immediately")
-                close_position_market(self.client, symbol)
-                self.last_skip_reason = "the protective stop could not be placed - position was closed immediately"
-                return None
-
-            order_data['is_trailing'] = True
-            order_data['stop_loss'] = ts_manager.stops[symbol].stop_loss_price if symbol in ts_manager.stops else None
-            logger.info(f"[EnhancedOrderManager] Order + protective stop placed for {symbol}: {order_data['order_id']}")
-            return order_data
+            return self._protect_entry(symbol, action, order, quantity, price, trade_id, leverage, atr, adx)
         except BinanceAPIException as e:
             logger.error(f"[EnhancedOrderManager] Failed to place {action} order for {symbol}: {e}")
             self.last_skip_reason = f"Binance rejected the order ({getattr(e, 'error_message', None) or e})"
+            code = getattr(e, 'error_code', None)  # None = server error (5xx): outcome unknown
+            self.last_retryable = code is None or code in RETRYABLE_CODES
+            self.last_uncertain = self.last_uncertain and (
+                order is not None or code is None or code in UNKNOWN_STATUS_CODES)
             return None
+
+    def recover_entry(self, symbol, action, trade_id, leverage):
+        """After an entry whose outcome is unknown: find its order by client id and, if it left an
+        open position, attach the stop. Returns (status, details), status being "done", "absent"
+        (never reached Binance), "closed" (filled, but flat since) or "uncertain" (ask again)."""
+        self.reset_attempt()
+        trade_id = str(trade_id).replace('trade_', '')
+        try:
+            order = self.client.query_order(symbol=symbol, origClientOrderId=f"trade_{trade_id}", recvWindow=10000)
+        except BinanceAPIException as e:
+            if getattr(e, 'error_code', None) == ORDER_NOT_FOUND:
+                return "absent", None
+            return "uncertain", None
+        except Exception as e:
+            logger.warning(f"[OrderManager] Could not look up entry trade_{trade_id} for {symbol}: {e}")
+            return "uncertain", None
+        quantity = float(order.get('executedQty') or 0)
+        status = str(order.get('status', '')).upper()
+        if quantity <= 0:
+            return ("absent" if status in ("CANCELED", "REJECTED", "EXPIRED") else "uncertain"), None
+        try:
+            positions = self.client.get_position_risk(symbol=symbol)
+            if not any(p['symbol'] == symbol and float(p['positionAmt']) != 0 for p in positions):
+                return "closed", None
+            price = float(order.get('avgPrice') or 0) or self.get_current_price(symbol)
+            if not price:
+                return "uncertain", None
+            details = self._protect_entry(symbol, action, order, quantity, price, trade_id, leverage, None, None)
+        except Exception as e:
+            logger.error(f"[OrderManager] Could not protect the recovered {symbol} entry yet: {e}")
+            return "uncertain", None
+        if details:
+            return "done", details
+        return ("uncertain" if self.last_uncertain else "closed"), None
+
+    def _protect_entry(self, symbol, action, order, quantity, price, trade_id, leverage, atr, adx):
+        """Attach the stop to a filled entry, or flatten it. Returns the order details or None."""
+        position_type = 'long' if action == 'buy' else 'short'
+        avg_price = _get_fill_price(self.client, symbol, order, fallback_price=price)
+
+        order_data = {
+            'order_id': str(order['orderId']),
+            'symbol': symbol,
+            'side': action,
+            'quantity': quantity,
+            'price': avg_price,
+            'timestamp': int(order.get('updateTime', order.get('transactTime', 0))),
+            'status': order['status'].lower(),
+            'trade_id': trade_id,
+            'pnl': 0.0,
+            'stop_loss': None,
+            'take_profit': None,
+            'is_trailing': False
+        }
+
+        # Atomic protective stop: a filled entry with no attached stop is never left
+        # open - if the stop can't be placed, the position is flattened immediately.
+        stop_id = ts_manager.initialize_trailing_stop(
+            symbol=symbol,
+            entry_price=avg_price,
+            position_type=position_type,
+            quantity=quantity,
+            atr=atr,
+            adx=adx,
+            trade_id=trade_id,
+            leverage=leverage
+        )
+        if not stop_id:
+            logger.error(f"[EnhancedOrderManager] Failed to attach protective stop for {symbol} - flattening position immediately")
+            flat = close_position_market(self.client, symbol)
+            # Still open and unprotected: keep looking after it instead of forgetting it.
+            self.last_retryable = self.last_uncertain = not flat
+            self.last_skip_reason = "the protective stop could not be placed - " + (
+                "position was closed immediately" if flat else "and the position could NOT be closed, retrying")
+            return None
+
+        order_data['is_trailing'] = True
+        order_data['stop_loss'] = ts_manager.stops[symbol].stop_loss_price if symbol in ts_manager.stops else None
+        logger.info(f"[EnhancedOrderManager] Order + protective stop placed for {symbol}: {order_data['order_id']}")
+        self.last_retryable = self.last_uncertain = False
+        return order_data
 
     def close_open_position(self, symbol):
         return close_open_position(self.client, symbol)

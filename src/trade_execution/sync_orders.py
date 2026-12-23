@@ -6,6 +6,7 @@ from binance.um_futures import UMFutures
 from src.monitoring.metrics import get_current_atr, get_current_adx
 from src.trade_execution.ultra_aggressive_trailing import TrailingStopManager
 from src.database.db_handler import insert_or_update_order, update_trade_on_close, insert_trade, execute_query
+from src.performance.net_pnl import net_result, trade_start_ms
 from src.trade_execution.order_manager import EnhancedOrderManager
 # UMFutures (binance-futures-connector) raises binance.error.ClientError/ServerError, not
 # python-binance's BinanceAPIException - catching only the latter caught nothing at all.
@@ -63,10 +64,8 @@ def sync_binance_trades_with_postgres(client: UMFutures, symbols, ts_manager: Tr
                         logger.error(f"[sync_orders] Failed to fetch ticker for {trade_symbol}: {e}")
                         exit_price = float(entry_price)  # Fallback to entry price
                     qty = float(qty)
-                    if str(side).lower() in ('buy', 'long'):
-                        pnl = (exit_price - float(entry_price)) * qty
-                    else:
-                        pnl = (float(entry_price) - exit_price) * qty
+                    result = net_result(client, trade_symbol, side, entry_price, exit_price, qty, trade_start_ms(trade_id))
+                    exit_price, pnl = result["exit_price"], result["net"]
                     execute_query(
                         "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s, closed_at = NOW() WHERE trade_id = %s",
                         params=(exit_price, pnl, trade_id)
