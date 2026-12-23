@@ -2,6 +2,7 @@
 Database connection and query utilities.
 Provides a singleton connection pool and query execution methods.
 """
+import os
 import psycopg2
 from psycopg2 import pool
 import logging
@@ -81,7 +82,7 @@ class DatabaseManager:
                 "host": db_config.get("host", "localhost"),
                 "database": db_config.get("database", "trading_bot"),
                 "user": db_config.get("user", "postgres"),
-                "password": db_config.get("password", ""),
+                "password": os.getenv("DB_PASSWORD") or db_config.get("password", ""),
                 "port": db_config.get("port", 5432),
                 "connect_timeout": self._config["connect_timeout"]
             }

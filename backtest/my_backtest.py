@@ -7,6 +7,7 @@ import datetime
 import logging
 import os
 import yaml
+from dotenv import load_dotenv
 from pathlib import Path
 import talib
 from scipy.stats import norm
@@ -591,12 +592,14 @@ def run_backtest(symbols_data, api_key='', api_secret=''):
         logger.error(f"Chart error: {e}")
 
 if __name__ == '__main__':
-    API_KEY = 'REMOVED_SECRET'
-    API_SECRET = 'REMOVED_SECRET'
+    # Optional: only needed to download missing data. Set them in .env (git-ignored).
+    load_dotenv(os.path.join(project_root, '.env'))
+    API_KEY = os.getenv('BINANCE_DATA_API_KEY', '')
+    API_SECRET = os.getenv('BINANCE_DATA_API_SECRET', '')
 
     symbols_data = {
         'BTCUSDT': './backtest/BTCUSDT_month.csv',
         'ETHUSDT': './backtest/ETHUSDT_month.csv',
         'XRPUSDT': './backtest/XRPUSDT_month.csv',
     }
-    run_backtest(symbols_data)
+    run_backtest(symbols_data, API_KEY, API_SECRET)

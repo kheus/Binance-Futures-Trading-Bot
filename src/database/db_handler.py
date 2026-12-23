@@ -11,16 +11,22 @@ import decimal
 from datetime import datetime, timedelta
 from sqlalchemy import create_engine
 
+from dotenv import load_dotenv
+
 logger = logging.getLogger(__name__)
 
 # Load database configuration
-CONFIG_PATH = Path(__file__).parent.parent.parent / "config" / "db_config.yaml"
+ROOT = Path(__file__).parent.parent.parent
+load_dotenv(ROOT / ".env")  # DB_PASSWORD lives there; variables already set are kept
+CONFIG_PATH = ROOT / "config" / "db_config.yaml"
+if not CONFIG_PATH.exists():  # git-ignored: a fresh clone only has the template
+    CONFIG_PATH = CONFIG_PATH.with_name("db_config.yaml.template")
 with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
     config = yaml.safe_load(f)
 
 DB_CONFIG = config["database"]["postgresql"]
-# Environment variables override db_config.yaml (used on the server, where the password lives in a
-# root-readable environment file instead of a file tracked by git).
+# Environment variables override db_config.yaml. The password comes from .env, or on the server from
+# a root-readable environment file; neither is tracked by git.
 HOST = os.getenv("DB_HOST") or DB_CONFIG["host"]
 # BOT_DB_NAME lets a testnet run use its own database, so it never touches live trade history.
 DBNAME = os.getenv("BOT_DB_NAME") or DB_CONFIG["database"]

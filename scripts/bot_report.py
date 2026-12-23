@@ -154,7 +154,10 @@ def windows_state():
 def read_db(name):
     import psycopg2
     import yaml
-    with open(os.path.join(ROOT, "config", "db_config.yaml"), encoding="utf-8-sig") as f:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(ROOT, ".env"))
+    path = os.path.join(ROOT, "config", "db_config.yaml")
+    with open(path if os.path.exists(path) else path + ".template", encoding="utf-8-sig") as f:
         c = yaml.safe_load(f)["database"]["postgresql"]
     k = psycopg2.connect(host=os.getenv("DB_HOST") or c["host"], port=os.getenv("DB_PORT") or c.get("port", 5432),
                          dbname=name, user=os.getenv("DB_USER") or c["user"],
