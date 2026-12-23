@@ -57,6 +57,7 @@ class DrawdownGuard:
         self.reduce_at, self.reduced_risk, self.halt_at = float(reduce_at), float(reduced_risk), float(halt_at)
         self.query, self.alert = query, alert or (lambda msg: None)
         self.state = None
+        self.unavailable = False  # last entry_terms() refusal was a read failure (temporary), not a halt
 
     # ------------------------------------------------------------------ storage
     def _load(self):
@@ -181,10 +182,12 @@ class DrawdownGuard:
 
     def entry_terms(self):
         """(risk_per_trade, sizing_capital) for a new entry, or (None, reason) when no entry is allowed."""
+        self.unavailable = False
         try:
             st = self.refresh()
             _, _, account_equity = self._account()
-        except GuardUnavailable as e:
+        except Exception as e:  # GuardUnavailable, or the second account read failing
+            self.unavailable = True
             return None, f"the drawdown guard could not read the account or the database ({e})"
         if st["halted"]:
             return None, (f"the drawdown guard has halted new entries ({st['drawdown']:.1%} below the peak); "

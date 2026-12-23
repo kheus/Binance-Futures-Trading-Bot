@@ -23,6 +23,8 @@ from src.processing_core.signal_generator import DataPreprocessor, StrategySelec
 from src.trade_execution.ultra_aggressive_trailing import TrailingStopManager, get_spread, cancel_bot_conditional_orders
 from src.monitoring.metrics import record_trade_metric
 from src.monitoring.alerting import send_telegram_alert
+from src.performance.net_pnl import net_result, trade_start_ms
+from src.trade_execution.entry_retry import EntryRetrier
 from src.performance.tracker import performance_tracker_loop, evaluate_signals
 from src.processing_core.indicators import calculate_indicators
 from src.risk.drawdown_guard import DrawdownGuard, GuardUnavailable
@@ -269,13 +271,6 @@ def _is_long(side):
     return str(side).lower() in ("buy", "long")
 
 
-def _compute_pnl(side, entry_price, exit_price, qty):
-    # quantity is already the leveraged contract size, so the raw diff IS the PnL.
-    if _is_long(side):
-        return (exit_price - entry_price) * qty
-    return (entry_price - exit_price) * qty
-
-
 def _current_price(symbol):
     return float(client.ticker_price(symbol=symbol)['price'])
 
@@ -297,18 +292,25 @@ def _close_tracked_position(symbol, exit_price, source):
     if not position:
         return None
     trade_id = position.get('trade_id')
-    pnl = _compute_pnl(position['side'], float(position['price']), float(exit_price), float(position['quantity']))
+    # Net of real fees and funding (estimated when the fills can't be read).
+    result = net_result(client, symbol, position['side'], position['price'], exit_price, position['quantity'],
+                        trade_start_ms(trade_id))
+    pnl, exit_price = result["net"], result["exit_price"]
     if trade_id:
         execute_query(
             "UPDATE trades SET status = 'CLOSED', exit_price = %s, pnl = %s, closed_at = NOW() WHERE trade_id = %s",
             (exit_price, pnl, trade_id)
         )
     _record_realized_pnl(pnl)
-    logger.info(f"[{source}] Position closed for {symbol}, trade_id={trade_id}, exit={exit_price}, PNL={pnl:.4f}")
+    logger.info(f"[{source}] Position closed for {symbol}, trade_id={trade_id}, exit={exit_price}, net PNL={pnl:.4f} "
+                f"(gross {result['gross']:.4f}, fees {result['fees']:.4f}, funding {result['funding']:+.4f}, "
+                f"{'exact' if result['exact'] else 'estimated'})")
     side = "LONG" if _is_long(position['side']) else "SHORT"
     send_telegram_alert(
         f"{'✅' if pnl >= 0 else '❌'} Closed {side} {symbol}: entry {float(position['price']):g} → exit {float(exit_price):g}\n"
-        f"PnL {pnl:+.2f} USDT ({pnl / CAPITAL * 100:+.1f}% of capital)\n"
+        f"Net PnL {pnl:+.2f} USDT ({pnl / CAPITAL * 100:+.1f}% of capital), "
+        f"gross {result['gross']:+.2f}, fees {result['fees']:.2f}, funding {result['funding']:+.2f}"
+        f"{'' if result['exact'] else ' (estimated)'}\n"
         f"Realized since bot start: {risk_state['cumulative_pnl']:+.2f} USDT\n"
         f"{drawdown_guard.summary()}"
     )
@@ -566,9 +568,10 @@ def _alert_signal_skipped(symbol, action, reason):
     send_telegram_alert(f"⚠️ Signal {side} {symbol} not executed: {reason}")
 
 
-def _enter_position(symbol, action, trade_id, max_leverage=None):
+def _enter_position(symbol, action, trade_id, max_leverage=None, quiet=False):
     """Risk-checked market entry with an attached protective stop. Returns the order details
     (also tracked in current_positions and the DB) or None when skipped or failed."""
+    order_manager.reset_attempt()
     # One position per symbol: a buy signal while already long used to open a SECOND entry,
     # doubling exposure while the stop only covered the new half. Check the exchange too, in
     # case the local state was cleared.
@@ -586,7 +589,9 @@ def _enter_position(symbol, action, trade_id, max_leverage=None):
     risk, sizing_capital = drawdown_guard.entry_terms()
     if risk is None:
         logger.warning(f"[RiskGuard] {action} signal for {symbol} not taken: {sizing_capital}")
-        _alert_signal_skipped(symbol, action, sizing_capital)
+        order_manager.last_retryable = drawdown_guard.unavailable
+        if not (quiet and order_manager.last_retryable):
+            _alert_signal_skipped(symbol, action, sizing_capital)
         return None
     # place_enhanced_order sizes the trade from risk_per_trade and the stop that will really be
     # placed, and atomically attaches that stop (or flattens on failure).
@@ -596,8 +601,15 @@ def _enter_position(symbol, action, trade_id, max_leverage=None):
     )
     if not details:
         logger.error(f"❌ [Order] Failed to place {action} order for {symbol}")
-        _alert_signal_skipped(symbol, action, getattr(order_manager, "last_skip_reason", None) or "order placement failed (see the log)")
+        if not (quiet and order_manager.last_retryable):
+            _alert_signal_skipped(symbol, action, (getattr(order_manager, "last_skip_reason", None) or "order placement failed (see the log)")
+                                  + (" - retrying" if order_manager.last_retryable else ""))
         return None
+    return _book_entry(symbol, action, details)
+
+
+def _book_entry(symbol, action, details):
+    """Track a filled and protected entry in memory and in the DB, and announce it."""
     details['strategy'] = STRATEGY
     current_positions[symbol] = {
         'side': 'long' if action == 'buy' else 'short',
@@ -619,9 +631,69 @@ def _enter_position(symbol, action, trade_id, max_leverage=None):
     return details
 
 
+def _is_protected(symbol):
+    """Tracked AND covered by a live stop. current_positions alone proves nothing: the periodic
+    sync lists every exchange position there, including one whose stop was never placed."""
+    stop = ts_manager.stops.get(symbol)
+    return bool(current_positions.get(symbol) and stop and stop.active and stop.trailing_stop_order_id)
+
+
+def _try_entry(symbol, action, trade_id, quiet):
+    try:
+        if _enter_position(symbol, action, trade_id, max_leverage=TREND_PARAMS.max_leverage, quiet=quiet):
+            return "done"
+    except Exception as e:
+        logger.error(f"❌ [Trend] {action} entry for {symbol} failed: {e}")
+        if _is_protected(symbol):
+            return "done"  # filled, protected and tracked: only the bookkeeping failed
+        if not quiet:
+            _alert_signal_skipped(symbol, action, f"{type(e).__name__}, retrying for up to 15 min")
+        return "uncertain" if order_manager.last_uncertain else "retry"
+    if order_manager.last_uncertain:
+        return "uncertain"
+    return "retry" if order_manager.last_retryable else "refused"
+
+
+def _recover_entry(symbol, action, trade_id):
+    if _is_protected(symbol):
+        return "done"
+    status, details = order_manager.recover_entry(symbol, action, trade_id, LEVERAGE)
+    if status == "done":
+        logger.warning(f"[Trend] {symbol} entry trade_{trade_id} had been filled: stop attached")
+        _book_entry(symbol, action, details)
+    return status
+
+
+entry_retrier = EntryRetrier(_try_entry, _recover_entry, send_telegram_alert, TREND_MAX_ENTRY_DELAY_MS)
+_pending_trail = {}  # symbol -> (trade_id, stop) of a stop move that failed, retried every poll
+
+
+def _trail_stop(symbol, stop, new_stop):
+    if ts_manager.move_stop(symbol, new_stop):
+        _pending_trail.pop(symbol, None)
+        execute_query("UPDATE trades SET stop_loss = %s WHERE trade_id = %s", (new_stop, stop.trade_id))
+        logger.info(f"[Trend] {symbol} stop trailed to {new_stop}")
+    else:
+        _pending_trail[symbol] = (stop.trade_id, new_stop)
+        logger.warning(f"[Trend] {symbol} stop could not be moved to {new_stop}, trying again shortly")
+
+
+def _retry_trail(symbol):
+    if symbol not in _pending_trail:
+        return
+    trade_id, new_stop = _pending_trail[symbol]
+    stop = ts_manager.stops.get(symbol)
+    if not current_positions.get(symbol) or not stop or not stop.active or stop.trade_id != trade_id:
+        del _pending_trail[symbol]
+        return
+    _trail_stop(symbol, stop, new_stop)
+
+
 def _trend_step(symbol, now_ms):
     """One evaluation of the trend strategy for `symbol`, once per newly closed bar:
     trail the stop of an open position, or look for an entry when flat."""
+    entry_retrier.tick(symbol, now_ms)
+    _retry_trail(symbol)
     if not trend_runner.due(symbol, now_ms):
         return
     previous = trend_runner.last_row.get(symbol)
@@ -639,10 +711,10 @@ def _trend_step(symbol, now_ms):
             return
         new_stop = format_price(client, symbol, trailed_stop(stop.position_type, stop.stop_loss_price, close, atr, TREND_PARAMS))
         if new_stop != stop.stop_loss_price:
-            if ts_manager.move_stop(symbol, new_stop):
-                execute_query("UPDATE trades SET stop_loss = %s WHERE trade_id = %s", (new_stop, stop.trade_id))
-                logger.info(f"[Trend] {symbol} stop trailed to {new_stop}")
+            _trail_stop(symbol, stop, new_stop)
         return
+    if symbol in entry_retrier.pending:
+        return  # a previous order's outcome is still unknown: settle it before any new entry
 
     action = entry_signal(row)
     if not action:
@@ -651,7 +723,7 @@ def _trend_step(symbol, now_ms):
         logger.info(f"[Trend] {symbol} {action} signal on a bar that closed too long ago - not chasing it")
         return
     logger.info(f"[Trend] {symbol} breakout signal: {action.upper()}")
-    _enter_position(symbol, action, trade_id=int(row["close_time"]), max_leverage=TREND_PARAMS.max_leverage)
+    entry_retrier.start(symbol, action, int(row["close_time"]), now_ms)
 
 
 def _daily_summary_text():
