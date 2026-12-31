@@ -17,14 +17,17 @@ if (Test-Dashboard) {  # a tunnel is already open
     exit 0
 }
 Write-Host "Connecting to the server..."
-$ssh = Start-Process ssh -NoNewWindow -PassThru -ArgumentList '-N', '-L', "127.0.0.1:${Port}:127.0.0.1:8050", '-i', "`"$key`"",
-    '-o', 'ExitOnForwardFailure=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', "ubuntu@$ip"
+$forward = @('-L', "127.0.0.1:${Port}:127.0.0.1:8050")
+# Also answer on the address the PC dashboard used (old bookmarks), unless something still uses it.
+if (-not (Get-NetTCPConnection -LocalPort 8050 -State Listen -ErrorAction SilentlyContinue)) { $forward += '-L', '127.0.0.1:8050:127.0.0.1:8050' }
+$ssh = Start-Process ssh -NoNewWindow -PassThru -ArgumentList (@('-N') + $forward + @('-i', "`"$key`"",
+    '-o', 'ExitOnForwardFailure=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', "ubuntu@$ip"))
 try {
     $ok = $false
     foreach ($i in 1..20) { if ($ssh.HasExited) { break }; if (Test-Dashboard) { $ok = $true; break }; Start-Sleep 1 }
     if (-not $ok) { Write-Host "Could not open the dashboard (server unreachable or dashboard stopped)." -ForegroundColor Red; Read-Host "Press Enter"; exit 1 }
     Write-Host "Dashboard: $url" -ForegroundColor Green
-    Write-Host "Keep this window open while you use it. Closing it does not stop the bot."
+    Write-Host "KEEP THIS WINDOW OPEN while you use the dashboard. Closing it does not stop the bot."
     if (-not $NoBrowser) { Start-Process $url }
     $ssh.WaitForExit()
     Write-Host "The connection was closed." -ForegroundColor Yellow
