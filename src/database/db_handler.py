@@ -9,7 +9,6 @@ import time
 import os
 import decimal
 from datetime import datetime, timedelta
-from sqlalchemy import create_engine
 
 from dotenv import load_dotenv
 
@@ -34,17 +33,24 @@ USER = os.getenv("DB_USER") or DB_CONFIG["user"]
 PASSWORD = os.getenv("DB_PASSWORD") or DB_CONFIG["password"]
 PORT = int(os.getenv("DB_PORT") or DB_CONFIG.get("port", 5432))
 
+# Light mode (BOT_LIGHT=1): one SQLite file per database name instead of a PostgreSQL server.
+LIGHT = os.getenv("BOT_LIGHT") == "1"
+
 # Initialize connection pool
 try:
-    connection_pool = psycopg2.pool.ThreadedConnectionPool(
-        minconn=2,
-        maxconn=20,
-        host=HOST,
-        dbname=DBNAME,
-        user=USER,
-        password=PASSWORD,
-        port=PORT
-    )
+    if LIGHT:
+        from src.database.sqlite_backend import SCHEMA, SQLitePool
+        connection_pool = SQLitePool(os.getenv("SQLITE_PATH") or str(ROOT / "data" / f"{DBNAME}.sqlite3"))
+    else:
+        connection_pool = psycopg2.pool.ThreadedConnectionPool(
+            minconn=2,
+            maxconn=20,
+            host=HOST,
+            dbname=DBNAME,
+            user=USER,
+            password=PASSWORD,
+            port=PORT
+        )
     logger.debug("[db_handler] Database connection pool initialized.")
 except Exception as e:
     logger.error(f"[db_handler] Failed to initialize connection pool: {e}")
@@ -96,7 +102,7 @@ def create_tables():
     """
     conn = None
     try:
-        schema_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "schema.sql"))
+        schema_path = SCHEMA if LIGHT else os.path.abspath(os.path.join(os.path.dirname(__file__), "schema.sql"))
         if not os.path.exists(schema_path):
             logger.error(f"[create_tables] schema.sql not found at {schema_path}")
             raise FileNotFoundError(f"schema.sql not found at {schema_path}")
@@ -489,7 +495,6 @@ def get_metrics():
         logger.error(f"Failed to fetch metrics: {e}")
         raise
 
-from sqlalchemy import create_engine
 
 def get_price_history(symbol, timeframe='1h', start_timestamp=None):
     """
@@ -519,6 +524,7 @@ def get_price_history(symbol, timeframe='1h', start_timestamp=None):
 
     try:
         # ✅ Connexion via SQLAlchemy
+        from sqlalchemy import create_engine
         engine_url = f"postgresql+psycopg2://{USER}:{PASSWORD}@{HOST}:{PORT}/{DBNAME}"
         engine = create_engine(engine_url)
 

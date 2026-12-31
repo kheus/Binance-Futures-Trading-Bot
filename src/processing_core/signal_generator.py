@@ -12,7 +12,6 @@ import numpy as np
 import pandas as pd
 import talib
 from datetime import datetime, timedelta
-from scipy.stats import norm
 from rich.console import Console
 from rich.table import Table
 from src.database.db_handler import insert_signal, insert_training_data, get_future_prices, get_training_data_count
@@ -177,6 +176,7 @@ class RiskManager:
         """Calculate Parametric Value at Risk (VaR)."""
         mu = returns.mean()
         sigma = returns.std()
+        from scipy.stats import norm  # ~50 MB, legacy strategy only
         return mu + sigma * norm.ppf(alpha)
 
     @staticmethod

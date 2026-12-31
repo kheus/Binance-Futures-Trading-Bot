@@ -20,3 +20,6 @@ config/db_config.yaml
 *.h5
 *.keras
 
+# light mode databases
+*.sqlite3
+*.sqlite3-*

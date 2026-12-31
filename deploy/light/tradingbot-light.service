@@ -1,0 +1,25 @@
+[Unit]
+Description=Trading bot, light mode (no Kafka, no PostgreSQL)
+After=network-online.target time-sync.target
+Wants=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=6
+
+[Service]
+User=@APP_USER@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=/etc/tradingbot/bot.env
+ExecStart=@APP_DIR@/.venv/bin/python -u src/processing_core/main_bot.py
+# The console repeats logs/main_bot.log at DEBUG level: keep it out of the system journal.
+StandardOutput=null
+StandardError=journal
+# The bot shuts down cleanly on SIGINT. Positions keep their stop on Binance while it is down.
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=always
+RestartSec=30
+MemoryMax=600M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

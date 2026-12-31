@@ -141,14 +141,16 @@ def port_open(port):
 
 
 def windows_state():
-    cmd = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | ForEach-Object { $_.CommandLine }; "
+    cmd = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | ForEach-Object { if ($_.CommandLine) { $_.CommandLine } else { 'HIDDEN' } }; "
            "'BATTERY ' + ((Get-CimInstance Win32_Battery | ForEach-Object { \"$($_.BatteryStatus) $($_.EstimatedChargeRemaining)\" }) -join '')")
     r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=45)
     if r.returncode:
         raise RuntimeError(r.stderr.strip()[:150])
     lines = r.stdout.splitlines()
     bat = next((x.split()[1:] for x in lines if x.startswith("BATTERY")), [])
-    return {n: any(p in x for x in lines) for n, p in PROCESSES.items()}, bat
+    # A program started as administrator hides its command line: unknown (None), not stopped.
+    hidden = "HIDDEN" in lines
+    return {n: any(p in x for x in lines) or (None if hidden else False) for n, p in PROCESSES.items()}, bat
 
 
 def read_db(name):
@@ -215,8 +217,10 @@ def main():
     try:
         procs, bat = windows_state()
         for n, up in procs.items():
-            print(f"  {n}: {'running' if up else 'STOPPED'}")
-            if not up:
+            print(f"  {n}: {'running' if up else 'unknown (started as administrator?)' if up is None else 'STOPPED'}")
+            if up is None:
+                warn.append(f"{n}: cannot tell if it runs, a Python program was started as administrator")
+            elif not up:
                 (warn if n == "dashboard" else crit).append(f"{n} is not running")
         if len(bat) == 2:
             plugged = bat[0] != "1"

@@ -8,7 +8,6 @@ import logging
 from logging.handlers import RotatingFileHandler
 from binance.um_futures import UMFutures
 from binance.websocket.um_futures.websocket_client import UMFuturesWebsocketClient
-from confluent_kafka import Consumer
 from src.data_ingestion.data_formatter import format_candle
 def train_or_load_model(*args, **kwargs):
     """Legacy LSTM strategy only. TensorFlow is imported on first use, so the trend strategy runs
@@ -45,7 +44,7 @@ from rich.logging import RichHandler
 import psycopg2.pool
 import signal
 from pathlib import Path
-from src.database.db_handler import connection_pool, execute_query
+from src.database.db_handler import connection_pool, execute_query, LIGHT, DBNAME
 
 # Initialize rich console for enhanced logging
 console = Console()
@@ -96,7 +95,9 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..
 config_path = os.path.join(project_root, 'config', 'config.yaml')
 kafka_config_path = os.path.join(project_root, 'config', 'kafka_config_local.yaml')
 
-for config_file in [config_path, kafka_config_path]:
+# Light mode (BOT_LIGHT=1) runs without Kafka and PostgreSQL: the trend strategy already reads its
+# prices from Binance directly, Kafka only fed the legacy indicators.
+for config_file in [config_path] if LIGHT else [config_path, kafka_config_path]:
     if not os.path.exists(config_file):
         logger.error(f"❌ [Config Error] Configuration file not found: {config_file}")
         raise FileNotFoundError(f"Configuration file not found: {config_file}")
@@ -104,8 +105,10 @@ for config_file in [config_path, kafka_config_path]:
 try:
     with open(config_path, 'r', encoding='utf-8') as f:
         config = yaml.safe_load(f)
-    with open(kafka_config_path, 'r', encoding='utf-8') as f:
-        kafka_config = yaml.safe_load(f)
+    kafka_config = None
+    if not LIGHT:
+        with open(kafka_config_path, 'r', encoding='utf-8') as f:
+            kafka_config = yaml.safe_load(f)
 except Exception as e:
     logger.error(f"❌ [Config Error] Failed to load configuration files: {e}")
     raise
@@ -127,7 +130,7 @@ SYMBOLS = binance_config["symbols"]
 TIMEFRAME = binance_config["timeframe"]
 CAPITAL = binance_config["capital"]
 LEVERAGE = binance_config["leverage"]
-KAFKA_BOOTSTRAP = kafka_config["kafka"]["bootstrap_servers"]
+KAFKA_BOOTSTRAP = None if LIGHT else kafka_config["kafka"]["bootstrap_servers"]
 MODEL_UPDATE_INTERVAL = 600  # 10 minutes pour réentraînement plus fréquent
 METRICS_UPDATE_INTERVAL = 300  # 5 minutes
 TRAILING_UPDATE_INTERVAL = binance_config.get("trailing_update_interval", 10)  # Default to 10 seconds
@@ -150,6 +153,13 @@ TREND_MODE = STRATEGY == "trend_breakout"
 TREND_PARAMS = TrendParams.from_config(strategy_config) if TREND_MODE else None
 TREND_POLL_SECONDS = 30
 TREND_MAX_ENTRY_DELAY_MS = 15 * 60 * 1000  # never enter on a bar that closed longer ago
+if LIGHT:
+    if not TREND_MODE:
+        raise ValueError("Light mode only supports strategy trend_breakout")
+    # Testnet and real-money trades must never share a file (they would share the drawdown guard).
+    if ("testnet" in binance_config["base_url"]) != DBNAME.endswith("_testnet"):
+        raise ValueError(f"BOT_DB_NAME '{DBNAME}' does not match {binance_config['base_url']}: "
+                         f"use trading_bot_testnet on the testnet, trading_bot for real money")
 DAILY_SUMMARY_HOUR = int((config.get("telegram") or {}).get("daily_summary_hour", 8))  # local time
 
 # Realized PnL since this process started - information only (alerts, daily summary). The
@@ -242,13 +252,18 @@ logger.debug(f"[MainBot] Current positions after sync: {current_positions}")
 
 # Initialize Kafka consumer
 try:
-    consumer = Consumer({
-        "bootstrap.servers": KAFKA_BOOTSTRAP,
-        "group.id": "trading_bot_group",
-        "auto.offset.reset": "latest",
-        "security.protocol": "PLAINTEXT"
-    })
-    logger.info(f"[Kafka] Consumer initialized with bootstrap servers: {KAFKA_BOOTSTRAP} 🛠️")
+    if LIGHT:
+        consumer = None
+        logger.info(f"[Light] Running without Kafka and PostgreSQL, database file: {connection_pool.path}")
+    else:
+        from confluent_kafka import Consumer
+        consumer = Consumer({
+            "bootstrap.servers": KAFKA_BOOTSTRAP,
+            "group.id": "trading_bot_group",
+            "auto.offset.reset": "latest",
+            "security.protocol": "PLAINTEXT"
+        })
+        logger.info(f"[Kafka] Consumer initialized with bootstrap servers: {KAFKA_BOOTSTRAP} 🛠️")
 except Exception as e:
     logger.error(f"❌ [Kafka] Failed to initialize consumer: {e}")
     raise
@@ -952,7 +967,7 @@ async def main():
     try:
         max_retries = 5
         retry_delay = 5
-        for attempt in range(max_retries):
+        for attempt in range(0 if LIGHT else max_retries):
             try:
                 consumer.subscribe(topics)
                 logger.info(f"[Kafka] Subscribed to topics: {topics} 📡")
@@ -969,8 +984,9 @@ async def main():
         logger.error(f"❌ [Kafka] Failed to subscribe to topics: {e}")
         raise
 
-    logger.info("[Main] Waiting for Kafka topics to be created...")
-    time.sleep(10)
+    if not LIGHT:
+        logger.info("[Main] Waiting for Kafka topics to be created...")
+        time.sleep(10)
 
     last_log_time = time.time()
     iteration_count = 0
@@ -1004,13 +1020,13 @@ async def main():
                     continue
                 last_sync_time = current_time
 
-            if iteration_count % 10 == 0:
+            if iteration_count % 10 == 0 and not LIGHT:
                 logger.info("[Main Loop] Starting iteration 🔄")
             iteration_count += 1
-            msg = consumer.poll(1.0)
+            msg = None if LIGHT else consumer.poll(1.0)
 
             if msg is None:
-                if current_time - last_log_time >= 5:
+                if current_time - last_log_time >= (60 if LIGHT else 5):
                     logger.info("[Main Loop] Running, awaiting data ⏳")
                     last_log_time = current_time
                 for symbol in SYMBOLS:
@@ -1034,7 +1050,7 @@ async def main():
                             logger.info(f"[Look] Prediction after update: {pred:.4f} 📈")
                             send_telegram_alert(f"[Look] Prediction after update: {pred:.4f}")
 
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(1 if LIGHT else 0.1)
                 continue
 
             if msg.error():
@@ -1148,6 +1164,13 @@ async def main():
         send_telegram_alert(f"Main loop error: {str(e)}")
         await asyncio.sleep(5)
 
+async def light_cleanup_loop():
+    """Keep the SQLite file small: prices and indicators older than 7 days are dropped once a day."""
+    while True:
+        clean_old_data()
+        await asyncio.sleep(24 * 3600)
+
+
 def tracker_loop():
     last_cleanup_date = None
     while True:
@@ -1170,8 +1193,9 @@ _GLOBAL_ASYNC_TASKS: List[asyncio.Task] = []
 
 def start_background_threads():
     """Start non-async threads (websocket, performance tracker)."""
-    performance_thread = threading.Thread(target=performance_tracker_loop, args=(client, SYMBOLS), daemon=True)
-    performance_thread.start()
+    if not LIGHT:  # scores the legacy LSTM predictions
+        performance_thread = threading.Thread(target=performance_tracker_loop, args=(client, SYMBOLS), daemon=True)
+        performance_thread.start()
     websocket_thread = threading.Thread(target=start_websocket, daemon=True)
     websocket_thread.start()
     logger.info("[Main] Background threads started (websocket & performance tracker).")
@@ -1200,8 +1224,9 @@ async def _shutdown(loop, reason="shutdown"):
     await asyncio.gather(*others, return_exceptions=True)
     # Close Kafka consumer
     try:
-        logger.info("[Shutdown] Closing Kafka consumer...")
-        consumer.close()
+        if consumer:
+            logger.info("[Shutdown] Closing Kafka consumer...")
+            consumer.close()
     except Exception as e:
         logger.warning(f"[Shutdown] Error closing consumer: {e}")
 
@@ -1249,6 +1274,8 @@ def run_bot():
             loop.run_until_complete(_create_and_register_task(trend_strategy_loop()))
         loop.run_until_complete(_create_and_register_task(daily_summary_loop()))
         loop.run_until_complete(_create_and_register_task(drawdown_guard_loop()))
+        if LIGHT:
+            loop.run_until_complete(_create_and_register_task(light_cleanup_loop()))
         # Run main; main itself is an endless loop until cancelled
         loop.run_until_complete(main())
     except KeyboardInterrupt:

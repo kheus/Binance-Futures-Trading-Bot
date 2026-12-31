@@ -15,7 +15,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
 from src.monitoring.alerting import send_telegram_alert  # noqa: E402
 
-SERVICES = ["kafka", "tradingbot-producer", "tradingbot-bot", "tradingbot-dashboard"]
+SERVICES = os.getenv("HEALTHCHECK_SERVICES", "kafka tradingbot-producer tradingbot-bot tradingbot-dashboard").split()
 LOG = os.path.join(ROOT, "logs", "main_bot.log")
 STATE = os.path.join(ROOT, "logs", "healthcheck_state.json")
 SILENT_AFTER = 600  # seconds without a log line
@@ -47,7 +47,7 @@ def main():
     fixed = [p for p in previous if p not in current]
     if new:
         send_telegram_alert("🚨 Server health check:\n- " + "\n- ".join(new) +
-                            "\nOpen positions keep their stop on Binance. Check: sudo systemctl status tradingbot-bot")
+                            "\nOpen positions keep their stop on Binance. Check: systemctl status 'tradingbot-*'")
     if fixed and not current:
         send_telegram_alert("✅ Server health check: everything is running again")
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
