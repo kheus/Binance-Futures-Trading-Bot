@@ -1,4 +1,4 @@
-# Light mode (BOT_LIGHT=1): trend strategy only, SQLite file, no Kafka, PostgreSQL server or dashboard.
+# Light mode (BOT_LIGHT=1): trend strategy only, SQLite file, no Kafka or PostgreSQL server.
 # TA-Lib's wheel includes the C library on Linux. psycopg2 is only imported, never connected.
 binance-futures-connector==4.1.0
 python-binance==1.0.29
@@ -8,6 +8,7 @@ pandas==2.2.3
 TA-Lib>=0.6.5,<0.7
 psycopg2-binary==2.9.10
 PyYAML==6.0.2
+Flask==3.1.1
 requests==2.32.3
 websocket-client==1.8.0
 rich==14.0.0

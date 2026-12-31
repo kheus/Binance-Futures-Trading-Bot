@@ -19,7 +19,7 @@ import yaml
 from flask import Flask, jsonify, send_from_directory
 from binance.um_futures import UMFutures
 
-from src.database.db_handler import execute_query, DBNAME
+from src.database.db_handler import execute_query, DBNAME, LIGHT
 from src.trade_execution.trend_breakout import (
     TrendParams, add_indicators, klines_to_closed_df, entry_signal, interval_ms,
 )
@@ -38,6 +38,9 @@ PARAMS = TrendParams.from_config(STRATEGY_CFG)
 SYMBOLS = BINANCE["symbols"]
 CAPITAL = float(BINANCE["capital"])
 IS_TESTNET = "testnet" in BINANCE["base_url"]
+
+if LIGHT:  # same SQLite file as the bot: this process must never be able to write to it
+    execute_query("PRAGMA query_only = ON")
 
 client = UMFutures(key=BINANCE["api_key"], secret=BINANCE["api_secret"], base_url=BINANCE["base_url"])
 app = Flask(__name__, static_folder=None)
@@ -186,10 +189,11 @@ def guard_snapshot():
 
 
 def health(log):
-    kafka = False
+    kafka = None if LIGHT else False  # None: light mode runs without Kafka
     try:
-        with socket.create_connection(("127.0.0.1", 9092), timeout=0.5):
-            kafka = True
+        if not LIGHT:
+            with socket.create_connection(("127.0.0.1", 9092), timeout=0.5):
+                kafka = True
     except OSError:
         pass
     candles = {}

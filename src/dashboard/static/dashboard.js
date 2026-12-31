@@ -153,7 +153,7 @@ function renderHealth() {
   const next = state.strategy.length ? Math.min(...state.strategy.map((s) => s.next_close_time)) : null;
   $("health").innerHTML = [
     chip(ageLevel(h.bot_last_log, 90, 600), "Bot", `last heartbeat ${ago(h.bot_last_log)}`),
-    chip(h.kafka ? "good" : "critical", "Kafka", h.kafka ? "connected" : "unreachable"),
+    h.kafka === null ? "" : chip(h.kafka ? "good" : "critical", "Kafka", h.kafka ? "connected" : "unreachable"),
     chip(ageLevel(candleIso, 180, 900), "Candles", `last received ${ago(candleIso)}`),
     chip(ageLevel(h.last_eval, 4.5 * 3600, 9 * 3600), "Strategy", `last evaluation ${ago(h.last_eval)}`),
     next ? `<span class="chip muted">Next 4h candle ${until(next + 1)} (${fmtDate(next + 1)})</span>` : "",

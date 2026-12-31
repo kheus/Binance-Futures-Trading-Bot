@@ -106,3 +106,12 @@ def test_drawdown_guard_halt_survives_a_restart_until_resumed(load):
     assert not g.state["halted"]
     t, event = db.execute_query("SELECT time, event FROM risk_events ORDER BY id DESC LIMIT 1", fetch=True)[0]
     assert event == "resume" and f"{t:%Y}" == f"{datetime.now(timezone.utc):%Y}"
+
+
+def test_dashboard_connection_cannot_write(load):
+    db = load()
+    db.insert_trade(trade())
+    db.execute_query("PRAGMA query_only = ON")  # what src/dashboard/app.py does at start in light mode
+    assert db.execute_query("SELECT COUNT(*) FROM trades", fetch=True) == [(1,)]
+    with pytest.raises(Exception, match="readonly"):
+        db.execute_query("DELETE FROM trades")

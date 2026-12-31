@@ -1,0 +1,22 @@
+[Unit]
+Description=Trading bot - read-only dashboard on 127.0.0.1:8050 (reach it through an SSH tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=@APP_USER@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=/etc/tradingbot/bot.env
+ExecStart=@APP_DIR@/.venv/bin/python -u -m src.dashboard.app
+StandardOutput=null
+Restart=always
+RestartSec=15
+# The bot comes first on a small server: the dashboard yields the CPU and is killed before it.
+Nice=10
+CPUWeight=20
+MemoryMax=300M
+OOMScoreAdjust=500
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

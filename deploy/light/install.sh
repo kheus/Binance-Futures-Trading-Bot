@@ -5,7 +5,7 @@
 #     bash deploy/light/install.sh [trading_bot_testnet|trading_bot]
 #
 # Safe to run again. It does NOT start the bot: copy config/config.yaml first, then
-#     sudo systemctl enable --now tradingbot-light tradingbot-healthcheck.timer
+#     sudo systemctl enable --now tradingbot-light tradingbot-healthcheck.timer tradingbot-dashboard
 # Never run two bots on the same Binance account at the same time.
 set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
