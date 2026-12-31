@@ -31,6 +31,19 @@ http://127.0.0.1:8051 (the server's address is read from `~/.oci/trading-bot.ip`
 ssh -N -L 8051:127.0.0.1:8050 -i ~/.ssh/oracle_bot.key ubuntu@<server address>
 ```
 
+### From a phone or any computer (Tailscale)
+
+A private network, free for personal use: only devices signed in to the owner's Tailscale account
+reach the page, and it stays closed to the internet. Use `serve`, never `funnel` (public).
+
+```bash
+sudo tailscale up --accept-dns=false --hostname=trading-bot   # open the link it prints to approve
+sudo tailscale serve --bg --http=80 8050                      # http://trading-bot.<tailnet>.ts.net
+```
+
+In the Tailscale admin console, choose "Disable key expiry" for the server, otherwise it must be
+approved again after 180 days.
+
 ## Safety
 
 The bot refuses to start when `BOT_DB_NAME` and `base_url` disagree (testnet name with the live
