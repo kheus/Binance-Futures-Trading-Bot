@@ -16,7 +16,7 @@ const pnlClass = (v) => (v >= 0.005 ? "gain" : v <= -0.005 ? "loss" : "");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const dateFmt = new Intl.DateTimeFormat("en-US", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const fmtDate = (v) => (v ? dateFmt.format(new Date(v)) : "—");
-const css = (name) => getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(name).trim();
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const STRAT_LABEL = { trend_breakout: "4h trend", lstm: "LSTM (legacy)", inconnue: "Unknown" };
 
 function ago(iso) {
@@ -51,7 +51,7 @@ async function refreshFast() {
 async function refreshStrategy() {
   try {
     const s = await getJSON("/api/strategy");
-    if (!s.error) { state.strategy = s; renderSymbols(); renderPositions(); }
+    if (!s.error) { state.strategy = s; renderSymbols(); renderTick(); }
   } catch (e) { /* shown by the next fast refresh if the server is down */ }
 }
 
@@ -84,12 +84,13 @@ function showBanner(html) { const b = $("banner"); b.innerHTML = html; b.hidden 
 function renderAll() {
   const o = state.overview;
   if (!o) return;
-  const net = $("network");
-  net.textContent = o.network === "live" ? "⚠ LIVE ACCOUNT" : "Testnet (paper money)";
-  net.className = "badge" + (o.network === "live" ? " live" : "");
-  $("strategy").textContent = `Strategy: ${STRAT_LABEL[o.config.strategy] || o.config.strategy}`;
-  $("database").textContent = `Database: ${o.database}`;
-  $("updated").textContent = `Updated ${state.lastUpdate.toLocaleTimeString("en-US")}`;
+  const net = $("network"), live = o.network === "live";
+  net.textContent = live ? "⚠ LIVE ACCOUNT" : "Testnet";
+  net.className = "badge " + (live ? "live" : "acc");
+  net.hidden = false;
+  $("sub").textContent = `${STRAT_LABEL[o.config.strategy] || o.config.strategy} · ${live ? "real money" : "paper money"}`;
+  $("sub").title = `Database: ${o.database}`;
+  renderTick();
 
   const problems = [];
   if (o.account_error) problems.push(`Cannot read the Binance account: ${esc(o.account_error)}`);
@@ -101,8 +102,15 @@ function renderAll() {
   if (state.strategy.length) renderSymbols();
 }
 
-function kpi(label, value, sub = "", cls = "", extra = "") {
-  return `<div class="kpi"><div class="label">${label}</div><div class="value num ${cls}">${value}</div>` +
+function renderTick() {
+  const next = state.strategy.length ? Math.min(...state.strategy.map((s) => s.next_close_time)) + 1 : null;
+  $("tick").innerHTML = state.strategy.map((s) => `<span>${esc(s.symbol.replace("USDT", ""))}<b>${fmtPrice(s.price)}</b></span>`).join("") +
+    (next ? `<span>Next candle<b>${until(next)}</b></span>` : "") +
+    (state.lastUpdate ? `<span>Updated<b>${state.lastUpdate.toLocaleTimeString("en-GB")}</b></span>` : "");
+}
+
+function kpi(label, value, sub = "", cls = "", extra = "", hero = false) {
+  return `<div class="kpi${hero ? " hero" : ""}"><div class="label">${label}</div><div class="value ${cls}">${value}</div>` +
     (sub ? `<div class="sub">${sub}</div>` : "") + extra + `</div>`;
 }
 
@@ -118,29 +126,31 @@ function renderKpis() {
     guardKpi = kpi("Drawdown guard", "–", "not evaluated yet (starts with the bot)");
   } else {
     const dd = g.drawdown || 0, used = Math.min(1, dd / g.halt_at);
-    const tierTxt = g.halted ? "HALTED" : g.tier === "reduced" ? `reduced · ${fmt(g.reduced_risk * 100, 1)}% risk` : `normal · ${fmt(g.risk * 100, 1)}% risk`;
-    const next = g.halted ? "resume command required"
-      : g.tier === "reduced" ? `halts at −${fmt(g.halt_at * 100, 0)}% (${fmt((g.halt_at - dd) * g.peak)} USDT away) · back to ${fmt(g.risk * 100, 1)}% under −${fmt(g.reduce_at * 100, 0)}%`
-      : `${fmt(g.reduced_risk * 100, 1)}% risk at −${fmt(g.reduce_at * 100, 0)}% (${fmt((g.reduce_at - dd) * g.peak)} USDT away) · halts at −${fmt(g.halt_at * 100, 0)}%`;
-    guardKpi = kpi("Drawdown guard", `${dd > 0.0005 ? "−" : ""}${fmt(dd * 100, 1)}% <small class="muted">${tierTxt}</small>`,
-      `from peak ${fmt(g.peak)} USDT · ${next}`, g.halted ? "loss" : "",
-      `<div class="meter" role="meter" aria-valuenow="${Math.round(used * 100)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${used * 100}%"></span></div>`);
+    const tierTxt = g.halted ? "halted" : `${fmt((g.tier === "reduced" ? g.reduced_risk : g.risk) * 100, 1)}% risk`;
+    const cut = `${fmt((g.reduce_at - dd) * g.peak)} USDT before risk is cut`, stop = `${fmt((g.halt_at - dd) * g.peak)} USDT before the bot halts`;
+    const next = g.halted ? "resume command required" : g.tier === "reduced" ? stop : cut;
+    guardKpi = kpi("Drawdown guard", `${dd > 0.0005 ? "−" : ""}${fmt(dd * 100, 1)}%<small>${tierTxt}</small>`, next, g.halted ? "loss" : "",
+      `<div class="meter" role="meter" aria-label="Drawdown, full at the halt level" aria-valuenow="${Math.round(used * 100)}" aria-valuemin="0" aria-valuemax="100"
+        title="From the ${fmt(g.peak)} USDT peak: ${fmt(g.reduced_risk * 100, 1)}% risk at −${fmt(g.reduce_at * 100, 0)}%, halt at −${fmt(g.halt_at * 100, 0)}%"><span style="width:${used * 100}%"></span></div>`);
   }
   const openRisk = (a.positions || []).reduce((s, p) => s + Math.min(0, p.pnl_at_stop ?? 0), 0);
 
+  const naked = (a.positions || []).some((p) => p.stop === null);
+  const riskKpi = naked ? kpi("Open risk", "No stop", "a position is unprotected", "loss")
+    : o.account ? kpi("Open risk", `${fmt(Math.abs(openRisk))}<small>USDT</small>`, "if every stop is hit") : kpi("Open risk", "–", "account not readable");
   $("kpis").innerHTML = [
-    kpi("Account balance", `${fmt(a.wallet)} <small class="muted">USDT</small>`, `Available: ${fmt(a.available)} USDT`),
+    kpi("Account balance", `${fmt(a.wallet)}<small>USDT</small>`, `Available: ${fmt(a.available)} USDT`, "", "", true),
     kpi("Unrealized PnL", signed(a.unrealized), `${(a.positions || []).length} open position(s)`, pnlClass(a.unrealized)),
     kpi("Realized PnL", signed(st.total), `${STRAT_LABEL[c.strategy] || c.strategy} · all: ${signed(statsOf(all).total)}`, pnlClass(st.total)),
     kpi("Closed trades", `${st.n}`, st.winRate === null ? "none yet" : `${fmt(st.winRate * 100, 0)}% winners`),
-    kpi("Open risk", `${fmt(-openRisk)} <small class="muted">USDT</small>`, "loss if every stop is hit"),
+    riskKpi,
     guardKpi,
   ].join("");
 }
 
 function chip(level, label, detail) {
   const icon = { good: "✓", warning: "!", critical: "✕" }[level];
-  return `<span class="chip"><span class="dot ${level}" aria-hidden="true">${icon}</span><span><b>${label}</b> · ${detail}</span></span>`;
+  return `<span class="chip"><span class="dot ${level}" aria-hidden="true">${icon}</span><span><b>${label}</b> ${detail}</span></span>`;
 }
 function ageLevel(iso, okSec, warnSec) {
   if (!iso) return "critical";
@@ -150,13 +160,11 @@ function ageLevel(iso, okSec, warnSec) {
 function renderHealth() {
   const h = state.overview.health;
   const candleIso = Object.values(h.candles).sort().pop();
-  const next = state.strategy.length ? Math.min(...state.strategy.map((s) => s.next_close_time)) : null;
   $("health").innerHTML = [
     chip(ageLevel(h.bot_last_log, 90, 600), "Bot", `last heartbeat ${ago(h.bot_last_log)}`),
     h.kafka === null ? "" : chip(h.kafka ? "good" : "critical", "Kafka", h.kafka ? "connected" : "unreachable"),
     chip(ageLevel(candleIso, 180, 900), "Candles", `last received ${ago(candleIso)}`),
     chip(ageLevel(h.last_eval, 4.5 * 3600, 9 * 3600), "Strategy", `last evaluation ${ago(h.last_eval)}`),
-    next ? `<span class="chip muted">Next 4h candle ${until(next + 1)} (${fmtDate(next + 1)})</span>` : "",
     (() => { const g = state.overview.guard; if (!g) return chip("warning", "Drawdown guard", "not evaluated yet");
       return g.halted ? chip("critical", "Drawdown guard", "HALTED - resume command required")
         : g.tier === "reduced" ? chip("warning", "Drawdown guard", `risk reduced to ${fmt(g.reduced_risk * 100, 1)}%`)
@@ -165,33 +173,38 @@ function renderHealth() {
 }
 
 function renderPositions() {
-  const positions = state.overview?.account?.positions || [];
-  if (!positions.length) {
-    $("positions").innerHTML = `<p class="muted">No open position. The bot is waiting for a breakout on a closed 4h candle.</p>`;
+  if (state.overview && !state.overview.account) {
+    $("positions").innerHTML = `<div class="card muted">Positions cannot be read from Binance right now. Check them in the Binance app.</div>`;
     return;
   }
-  const rows = positions.map((p) => {
+  const positions = state.overview?.account?.positions || [];
+  if (!positions.length) {
+    $("positions").innerHTML = `<div class="card muted">No open position. The bot is waiting for a breakout on a closed 4h candle.</div>`;
+    return;
+  }
+  $("positions").innerHTML = positions.map((p) => {
     const covered = p.stops.filter((s) => s.bot).reduce((s, x) => s + x.qty, 0);
-    const stopNote = p.stop === null ? `<span class="loss">✕ no stop</span>`
-      : covered + 1e-12 < p.qty ? `<span class="loss">! partial stop (${fmt(covered, 3)})</span>` : "✓ covered";
-    const atStop = p.pnl_at_stop;
-    return `<tr>
-      <td><b>${esc(p.symbol)}</b></td>
-      <td class="side">${p.side === "long" ? "▲ Long" : "▼ Short"}</td>
-      <td class="r">${fmt(p.qty, 3)}</td>
-      <td class="r">${fmtPrice(p.entry)}</td>
-      <td class="r">${fmtPrice(p.mark)}</td>
-      <td class="r ${pnlClass(p.upnl)}">${signed(p.upnl)}</td>
-      <td class="r">${p.stop === null ? "—" : fmtPrice(p.stop)}</td>
-      <td>${stopNote}</td>
-      <td class="r ${pnlClass(atStop)}">${atStop === null ? "—" : signed(atStop)}</td>
-      <td class="r">${fmt(p.notional)}</td></tr>`;
+    const cover = p.stop === null ? `<span class="badge live">✕ No stop</span>`
+      : covered + 1e-12 < p.qty ? `<span class="badge live">! Partial stop (${fmt(covered, 3)})</span>` : `<span class="badge up">✓ Stop covers all</span>`;
+    const tile = (k, v, cls = "", sub = "") => `<div><span>${k}</span><b class="${cls}">${v}</b>${sub ? `<small>${sub}</small>` : ""}</div>`;
+    const long = p.side === "long", pct = (p.mark / p.entry - 1) * (long ? 100 : -100);
+    // where the price stands between the stop and the entry (the far end once in profit)
+    let track = "";
+    if (p.stop !== null) {
+      const win = p.upnl > 0, far = win ? p.mark : p.entry, at = Math.max(0, Math.min(1, (p.mark - p.stop) / (far - p.stop || 1)));
+      track = `<div class="track" role="img" aria-label="Price is ${fmt(Math.abs(p.mark / p.stop - 1) * 100, 2)}% away from the stop"><i class="${win ? "win" : ""}" style="width:${at * 100}%"></i><u style="left:${at * 100}%"></u></div>
+        <div class="ends"><span>Stop ${fmtPrice(p.stop)}</span><span>${fmt(Math.abs(p.mark / p.stop - 1) * 100, 2)}% from the stop</span><span>${win ? "Now" : "Entry"} ${fmtPrice(far)}</span></div>`;
+    }
+    return `<div class="card"><h3><span>${esc(p.symbol)} <span class="badge ${long ? "up" : "down"}">${long ? "▲ Long" : "▼ Short"}</span></span>${cover}</h3>
+      <div class="tiles big">${[
+        tile("Unrealized PnL", signed(p.upnl), pnlClass(p.upnl), `${signed(pct)}% on price`),
+        tile("Entry", fmtPrice(p.entry), "", `${fmt(p.qty, 3)} ${esc(p.symbol.replace("USDT", ""))}`),
+        tile("Mark price", fmtPrice(p.mark)),
+        tile("Stop", p.stop === null ? "—" : fmtPrice(p.stop)),
+        tile("PnL at stop", p.pnl_at_stop === null ? "—" : signed(p.pnl_at_stop), pnlClass(p.pnl_at_stop), p.pnl_at_stop > 0 ? "profit locked in" : "risk still open"),
+        tile("Exposure", fmt(p.notional), "", "USDT"),
+      ].join("")}</div>${track}</div>`;
   }).join("");
-  $("positions").innerHTML = `<div class="table-scroll"><table>
-    <thead><tr><th>Symbol</th><th>Side</th><th class="r">Quantity</th><th class="r">Entry</th><th class="r">Mark price</th>
-    <th class="r">Unrealized PnL</th><th class="r">Stop</th><th>Protection</th>
-    <th class="r" title="PnL if the stop is hit: negative = risk, positive = locked-in profit">PnL at stop</th>
-    <th class="r">Exposure (USDT)</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function renderSymbols() {
@@ -200,9 +213,10 @@ function renderSymbols() {
   const container = $("symbols");
   if (container.children.length !== state.strategy.length) {
     container.innerHTML = state.strategy.map((s) => `
-      <article class="symbol-card" id="card-${s.symbol}">
-        <div class="sym-head"><div class="sym-title" data-role="title"></div><div data-role="pills"></div></div>
-        <div class="sym-facts" data-role="facts"></div>
+      <article class="card" id="card-${s.symbol}">
+        <h3><span data-role="title"></span><span class="badges" data-role="pills"></span></h3>
+        <div class="price" data-role="price"></div>
+        <div class="tiles" data-role="facts"></div>
         <div class="legend">
           <span><i class="sw-up"></i>Up candle</span><span><i class="sw-down"></i>Down candle</span>
           <span><i class="sw-ema"></i>EMA ${state.overview?.config?.params?.ema_len ?? 200}</span>
@@ -217,20 +231,18 @@ function renderSymbols() {
     const card = $(`card-${s.symbol}`);
     const pos = positions.find((p) => p.symbol === s.symbol);
     const up = s.regime === "up";
-    card.querySelector('[data-role="title"]').innerHTML =
-      `<h2>${esc(s.symbol)}</h2><span class="price num">${fmtPrice(s.price)}</span><span class="muted">4h candles</span>`;
+    const ema = state.overview?.config?.params?.ema_len ?? 200;
+    card.querySelector('[data-role="title"]').textContent = s.symbol;
+    card.querySelector('[data-role="price"]').innerHTML = `${fmtPrice(s.price)}<small>USDT · 4h candles</small>`;
     card.querySelector('[data-role="pills"]').innerHTML =
-      `<span class="pill">${up ? "▲ Above EMA: longs only" : "▼ Below EMA: shorts only"}</span> ` +
-      (pos ? `<span class="pill">Position: ${pos.side === "long" ? "long" : "short"} ${fmt(pos.qty, 3)}</span>`
-           : `<span class="pill">No position</span>`);
-    const trig = up ? `Long if close > ${fmtPrice(s.next_hi)}` : `Short if close < ${fmtPrice(s.next_lo)}`;
+      `<span class="badge ${up ? "up" : "down"}">${up ? "▲ Above EMA: longs only" : "▼ Below EMA: shorts only"}</span>` +
+      (pos ? `<span class="badge acc">In position</span>` : "");
     card.querySelector('[data-role="facts"]').innerHTML = [
-      ["Trigger (next candle)", pos ? "— (position open)" : trig],
-      ["Distance to trigger", pos ? "—" : `${fmt(Math.abs(s.distance_pct), 2)}%`],
-      [`EMA ${state.overview?.config?.params?.ema_len ?? 200}`, fmtPrice(s.ema)],
-      ["ATR (4h volatility)", fmtPrice(s.atr)],
-      ["Candle closes", `${fmtDate(s.next_close_time + 1)} (${until(s.next_close_time + 1)})`],
-    ].map(([k, v]) => `<div class="fact"><div class="k">${k}</div><div class="v num">${v}</div></div>`).join("");
+      [up ? "Long if close above" : "Short if close below", pos ? "—" : fmtPrice(up ? s.next_hi : s.next_lo), pos ? "position open" : `${fmt(Math.abs(s.distance_pct), 2)}% ${s.distance_pct < 0 ? "beyond" : "away"}`],
+      [`EMA ${ema}`, fmtPrice(s.ema), "trend filter"],
+      ["ATR", fmtPrice(s.atr), "4h volatility"],
+      ["Candle closes", until(s.next_close_time + 1), fmtDate(s.next_close_time + 1)],
+    ].map(([k, v, d]) => `<div><span>${k}</span><b>${v}</b><small>${d}</small></div>`).join("");
     drawCandles(card.querySelector('[data-role="chart"]'), card.querySelector('[data-role="tip"]'), s, pos);
   }
 }
@@ -251,7 +263,7 @@ function renderResults() {
     ["Best trade", st.best === null ? "—" : signed(st.best)],
     ["Worst trade", st.worst === null ? "—" : signed(st.worst)],
     ["Max drawdown", fmt(st.maxDD)],
-  ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
+  ].map(([k, v]) => `<div><span>${k}</span><span>${v}</span></div>`).join("");
   drawEquity(closed);
 
   $("trades-sub").textContent = `${trades.length} trade(s) · ${label}`;
@@ -262,11 +274,11 @@ function renderResults() {
   $("trades").innerHTML = `<table><thead><tr><th>Opened</th><th>Closed</th><th>Symbol</th><th>Side</th><th>Strategy</th>
     <th class="r">Quantity</th><th class="r">Entry</th><th class="r">Exit</th><th class="r">PnL</th><th>Status</th></tr></thead><tbody>` +
     trades.slice(0, 200).map((t) => `<tr>
-      <td>${fmtDate(t.opened)}</td><td>${fmtDate(t.closed)}</td><td><b>${esc(t.symbol)}</b></td>
-      <td class="side">${t.side === "long" ? "▲ Long" : "▼ Short"}</td><td>${esc(STRAT_LABEL[t.strategy] || t.strategy)}</td>
+      <td>${fmtDate(t.opened)}</td><td>${fmtDate(t.closed)}</td><td class="t"><b>${esc(t.symbol)}</b></td>
+      <td class="t">${t.side === "long" ? "▲ Long" : "▼ Short"}</td><td class="t">${esc(STRAT_LABEL[t.strategy] || t.strategy)}</td>
       <td class="r">${fmt(t.qty, 3)}</td><td class="r">${fmtPrice(t.entry)}</td><td class="r">${t.exit ? fmtPrice(t.exit) : "—"}</td>
       <td class="r ${pnlClass(t.pnl)}">${t.status === "closed" ? signed(t.pnl) : "—"}</td>
-      <td>${t.status === "closed" ? "Closed" : "Open"}</td></tr>`).join("") + `</tbody></table>`;
+      <td class="t">${t.status === "closed" ? "Closed" : `<span class="badge acc">Open</span>`}</td></tr>`).join("") + `</tbody></table>`;
 }
 
 const EVENT_LABEL = { signal: "Signal", entry: "Entry", exit: "Exit", trail: "Stop moved", risk: "Risk guard",
@@ -313,8 +325,8 @@ function placeTip(tip, wrap, x, y, html) {
 
 function drawCandles(canvas, tip, s, pos) {
   const { ctx, w, h } = setupCanvas(canvas);
-  const bars = s.bars;
-  const pad = { l: 8, r: 78, t: 10, b: 24 };
+  const bars = w < 520 ? s.bars.slice(-60) : s.bars;  // readable candles on a phone
+  const pad = { l: 4, r: 84, t: 10, b: 24 };
   const levels = [];
   if (pos) {
     levels.push({ v: pos.entry, label: `Entry ${fmtPrice(pos.entry)}` });
@@ -338,12 +350,12 @@ function drawCandles(canvas, tip, s, pos) {
   for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 16) labels[i].y = labels[i - 1].y + 16;
 
   // grid + y labels
-  ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "middle";
+  ctx.font = "11px Inter, system-ui, sans-serif"; ctx.textBaseline = "middle";
   for (const v of niceTicks(lo, hi, 5)) {
-    ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1;
+    ctx.strokeStyle = css("--line"); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(pad.l, Math.round(Y(v)) + 0.5); ctx.lineTo(w - pad.r, Math.round(Y(v)) + 0.5); ctx.stroke();
     if (labels.some((L) => Math.abs(L.y - Y(v)) < 14)) continue;
-    ctx.fillStyle = css("--text-secondary"); ctx.fillText(fmtPrice(v), w - pad.r + 6, Y(v));
+    ctx.fillStyle = css("--mute"); ctx.fillText(fmtPrice(v), w - pad.r + 6, Y(v));
   }
   // x labels: one per day boundary, spaced
   ctx.textBaseline = "top"; ctx.textAlign = "center";
@@ -352,7 +364,7 @@ function drawCandles(canvas, tip, s, pos) {
     const d = new Date(b.t);
     if (d.getHours() === 0 || i === 0) {
       if (X(i) - lastX > 70 && X(i) - 24 >= pad.l) {
-        ctx.fillStyle = css("--text-secondary");
+        ctx.fillStyle = css("--mute");
         ctx.fillText(d.toLocaleDateString("en-US", { day: "2-digit", month: "short" }), X(i), h - pad.b + 7);
         lastX = X(i);
       }
@@ -364,7 +376,7 @@ function drawCandles(canvas, tip, s, pos) {
 
   // Donchian band (thin, neutral)
   for (const key of ["hi", "lo"]) {
-    ctx.strokeStyle = css("--text-secondary"); ctx.lineWidth = 1; ctx.beginPath();
+    ctx.strokeStyle = css("--mute"); ctx.lineWidth = 1; ctx.beginPath();
     let started = false;
     bars.forEach((b, i) => {
       if (b[key] === null) { started = false; return; }
@@ -374,7 +386,7 @@ function drawCandles(canvas, tip, s, pos) {
     });
     ctx.stroke();
   }
-  // candles: up = hollow blue, down = filled red (shape + color)
+  // candles: up = hollow green, down = filled red (shape + color)
   const bw = Math.max(2, Math.min(10, step * 0.62));
   bars.forEach((b, i) => {
     const upc = b.c >= b.o, col = upc ? css("--up") : css("--down");
@@ -389,20 +401,20 @@ function drawCandles(canvas, tip, s, pos) {
   });
   ctx.globalAlpha = 1;
   // EMA (2px) + direct label
-  ctx.strokeStyle = css("--ema"); ctx.lineWidth = 2; ctx.beginPath();
+  ctx.strokeStyle = css("--acc"); ctx.lineWidth = 2; ctx.beginPath();
   let started = false;
   bars.forEach((b, i) => { if (b.ema === null) return; started ? ctx.lineTo(X(i), Y(b.ema)) : ctx.moveTo(X(i), Y(b.ema)); started = true; });
   ctx.stroke();
   // levels (entry / stop): dashed neutral ink with direct label
   for (const L of levels) {
-    ctx.strokeStyle = css("--level"); ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = css("--ink"); ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
     ctx.beginPath(); ctx.moveTo(pad.l, Y(L.v)); ctx.lineTo(w - pad.r, Y(L.v)); ctx.stroke(); ctx.setLineDash([]);
   }
-  ctx.textBaseline = "middle"; ctx.font = "600 11px system-ui, sans-serif";
+  ctx.textBaseline = "middle"; ctx.font = "600 11px Inter, system-ui, sans-serif";
   for (const L of labels) {
     const tw = ctx.measureText(L.text).width;
-    ctx.fillStyle = css("--surface-2"); ctx.fillRect(w - pad.r + 2, L.y - 8, Math.min(tw + 8, pad.r - 2), 16);
-    ctx.fillStyle = css("--text-primary"); ctx.fillText(L.text, w - pad.r + 6, L.y, pad.r - 10);
+    ctx.fillStyle = css("--p2"); ctx.fillRect(w - pad.r + 2, L.y - 8, Math.min(tw + 8, pad.r - 2), 16);
+    ctx.fillStyle = css("--ink"); ctx.fillText(L.text, w - pad.r + 6, L.y, pad.r - 10);
   }
 
   // hover: crosshair + tooltip
@@ -444,21 +456,26 @@ function drawEquity(closed) {
   const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
   const X = (x) => pad.l + (pts.length > 1 ? x / (pts.length - 1) : 0.5) * pw;
   const Y = (v) => pad.t + (hi - v) / (hi - lo) * ph;
-  ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "middle"; ctx.textAlign = "right";
+  ctx.font = "11px Inter, system-ui, sans-serif"; ctx.textBaseline = "middle"; ctx.textAlign = "right";
   for (const v of niceTicks(lo, hi, 4)) {
-    ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1;
+    ctx.strokeStyle = css("--line"); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(pad.l, Math.round(Y(v)) + 0.5); ctx.lineTo(w - pad.r, Math.round(Y(v)) + 0.5); ctx.stroke();
-    ctx.fillStyle = css("--text-secondary"); ctx.fillText(signed(v, Math.abs(hi - lo) < 10 ? 1 : 0), pad.l - 8, Y(v));
+    ctx.fillStyle = css("--mute"); ctx.fillText(signed(v, Math.abs(hi - lo) < 10 ? 1 : 0), pad.l - 8, Y(v));
   }
   ctx.strokeStyle = css("--axis"); ctx.beginPath(); ctx.moveTo(pad.l, Math.round(Y(0)) + 0.5); ctx.lineTo(w - pad.r, Math.round(Y(0)) + 0.5); ctx.stroke();
-  ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillStyle = css("--text-secondary");
+  ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillStyle = css("--mute");
   const every = Math.max(1, Math.ceil((pts.length - 1) / 8));
   pts.forEach((p) => { if (p.x && (p.x % every === 0 || p.x === pts.length - 1)) ctx.fillText(`#${p.x}`, X(p.x), h - pad.b + 7); });
-  ctx.strokeStyle = css("--up"); ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.beginPath();
+  const fill = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
+  fill.addColorStop(0, css("--acc2") + "40"); fill.addColorStop(1, css("--acc2") + "0a");
+  ctx.fillStyle = fill; ctx.beginPath(); ctx.moveTo(X(0), Y(0));
+  pts.forEach((p) => ctx.lineTo(X(p.x), Y(p.v)));
+  ctx.lineTo(X(pts[pts.length - 1].x), Y(0)); ctx.fill();
+  ctx.strokeStyle = css("--acc2"); ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.beginPath();
   pts.forEach((p, i) => (i ? ctx.lineTo(X(p.x), Y(p.v)) : ctx.moveTo(X(p.x), Y(p.v))));
   ctx.stroke();
   const last = pts[pts.length - 1];
-  ctx.fillStyle = css("--up"); ctx.strokeStyle = css("--surface-1"); ctx.lineWidth = 2;
+  ctx.fillStyle = css("--acc2"); ctx.strokeStyle = css("--p1"); ctx.lineWidth = 2;
   ctx.beginPath(); ctx.arc(X(last.x), Y(last.v), 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
 
   const wrap = canvas.parentElement;
@@ -471,7 +488,7 @@ function drawEquity(closed) {
     const c2 = canvas.getContext("2d");
     c2.strokeStyle = css("--axis"); c2.lineWidth = 1;
     c2.beginPath(); c2.moveTo(X(best.x), pad.t); c2.lineTo(X(best.x), h - pad.b); c2.stroke();
-    c2.fillStyle = css("--up"); c2.strokeStyle = css("--surface-1"); c2.lineWidth = 2;
+    c2.fillStyle = css("--acc2"); c2.strokeStyle = css("--p1"); c2.lineWidth = 2;
     c2.beginPath(); c2.arc(X(best.x), Y(best.v), 5, 0, Math.PI * 2); c2.fill(); c2.stroke();
     const t = best.t, row = (k, v) => `<div class="row"><span>${k}</span><b class="num">${v}</b></div>`;
     placeTip(tip, wrap, X(best.x), Y(best.v),
@@ -485,20 +502,21 @@ function drawEquity(closed) {
 // ------------------------------------------------------------------ controls
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  $("theme").textContent = theme === "light" ? "Dark theme" : "Light theme";
+  $("theme").textContent = theme === "light" ? "Dark mode" : "Light mode";
   localStorage.setItem("dash-theme", theme);
   if (state.overview) { renderAll(); renderSymbols(); }
 }
 $("theme").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light"));
 document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
   state.filter = b.dataset.filter;
-  document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-selected", x === b); });
+  document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", x === b); });
   renderResults();
 }));
 window.addEventListener("resize", () => { if (state.overview) { renderSymbols(); renderResults(); } });
 
 applyTheme(localStorage.getItem("dash-theme") || "dark");
+document.fonts?.ready.then(() => { if (state.overview) { renderSymbols(); renderResults(); } });  // canvas text in the final font
 refreshFast().then(refreshStrategy);
 setInterval(refreshFast, 10000);
 setInterval(refreshStrategy, 60000);
-setInterval(() => { if (state.overview) renderHealth(); }, 1000 * 15);
+setInterval(() => { if (state.overview) { renderHealth(); renderTick(); } }, 1000 * 15);

@@ -3,87 +3,84 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0a0e16">
 <title>Trading Bot — Dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="/static/dashboard.css">
 </head>
 <body>
-<div class="viz-root">
-  <header class="top">
+<div class="top">
+  <div class="bar">
     <div class="brand">
-      <h1>Trading Bot</h1>
-      <span id="network" class="badge">…</span>
-      <span id="strategy" class="badge subtle">…</span>
-      <span id="database" class="badge subtle">…</span>
+      <div class="logo" aria-hidden="true">₿</div>
+      <div><h1>Trading desk</h1><span id="sub">Loading…</span></div>
+      <span id="network" class="badge" hidden></span>
     </div>
-    <div class="top-right">
-      <span id="updated" class="muted">Loading…</span>
-      <button id="theme" class="btn" type="button" aria-label="Switch theme">Light theme</button>
-    </div>
-  </header>
-
-  <div id="banner" class="banner" hidden></div>
-
-  <section class="kpis" id="kpis" aria-label="Key figures"></section>
-
-  <section class="health" id="health" aria-label="System health"></section>
-
-  <section class="symbols" id="symbols" aria-label="Strategy by symbol"></section>
-
-  <section class="panel">
-    <div class="panel-head">
-      <h2>Open positions</h2>
-      <span class="muted">Live Binance data · stop = protective order resting on the exchange</span>
-    </div>
-    <div id="positions"></div>
-  </section>
-
-  <div class="filters" role="tablist" aria-label="Strategy filter">
-    <span class="muted">Results:</span>
-    <button class="tab active" data-filter="current" role="tab" aria-selected="true">Active strategy</button>
-    <button class="tab" data-filter="all" role="tab" aria-selected="false">All trades</button>
+    <div class="tick" id="tick"></div>
+    <button type="button" id="theme">Light mode</button>
   </div>
-
-  <section class="grid-2">
-    <div class="panel">
-      <div class="panel-head">
-        <h2>Cumulative realized PnL</h2>
-        <span class="muted" id="equity-sub"></span>
-      </div>
-      <div class="chart-wrap" id="equity-wrap">
-        <canvas id="equity" height="240" role="img" aria-label="Cumulative realized PnL curve"></canvas>
-        <div class="tooltip" id="equity-tip" hidden></div>
-        <div class="empty" id="equity-empty" hidden></div>
-      </div>
-    </div>
-    <div class="panel">
-      <div class="panel-head"><h2>Statistics</h2><span class="muted">closed trades</span></div>
-      <dl class="stats" id="stats"></dl>
-    </div>
-  </section>
-
-  <section class="panel">
-    <div class="panel-head">
-      <h2>Trade history</h2>
-      <span class="muted" id="trades-sub"></span>
-    </div>
-    <div class="table-scroll" id="trades"></div>
-  </section>
-
-  <section class="grid-2">
-    <div class="panel">
-      <div class="panel-head"><h2>Bot activity</h2><span class="muted">from the log</span></div>
-      <ul class="feed" id="events"></ul>
-    </div>
-    <div class="panel">
-      <div class="panel-head"><h2>Alerts and errors</h2><span class="muted">recent warnings</span></div>
-      <ul class="feed" id="problems"></ul>
-    </div>
-  </section>
-
-  <footer class="muted">
-    Read-only: this dashboard never places or cancels an order. Past performance does not guarantee future results.
-  </footer>
+  <nav aria-label="Sections"><a href="#overview">Overview</a><a href="#markets">Markets</a><a href="#position">Open position</a><a href="#results">Results</a><a href="#history">Trade history</a><a href="#activity">Activity</a></nav>
 </div>
+
+<main class="wrap">
+  <div id="banner" class="banner" role="alert" hidden></div>
+
+  <section id="overview">
+    <div class="kpis" id="kpis" aria-label="Key figures"></div>
+    <div class="card health" id="health" aria-label="System health"></div>
+  </section>
+
+  <section class="sec" id="markets">
+    <h2>Markets</h2>
+    <p>What the bot sees on each pair. It only acts when a 4-hour candle closes beyond the trigger.</p>
+    <div class="two wide" id="symbols"></div>
+  </section>
+
+  <section class="sec" id="position">
+    <h2>Open position</h2>
+    <p>Live from Binance. The stop is a protective order resting on the exchange, so it works even if the bot is off.</p>
+    <div class="stack" id="positions"></div>
+  </section>
+
+  <section class="sec" id="results">
+    <h2>Results</h2>
+    <p>Realized profit and loss on closed trades, in USDT.</p>
+    <div class="seg" role="group" aria-label="Trades to include">
+      <button type="button" class="tab on" data-filter="current" aria-pressed="true">Active strategy</button>
+      <button type="button" class="tab" data-filter="all" aria-pressed="false">All trades</button>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h3>Cumulative PnL <small id="equity-sub"></small></h3>
+        <div class="chart-wrap">
+          <canvas id="equity" height="280" role="img" aria-label="Cumulative realized PnL curve"></canvas>
+          <div class="tooltip" id="equity-tip" hidden></div>
+          <div class="empty" id="equity-empty" hidden></div>
+        </div>
+      </div>
+      <div class="card"><h3>Statistics <small>closed trades</small></h3><div class="wf" id="stats"></div></div>
+    </div>
+  </section>
+
+  <section class="sec" id="history">
+    <h2>Trade history</h2>
+    <p id="trades-sub"></p>
+    <div class="card"><div class="scroll tall" id="trades"></div></div>
+  </section>
+
+  <section class="sec" id="activity">
+    <h2>Activity</h2>
+    <p>What the bot wrote in its log, most recent first.</p>
+    <div class="two">
+      <div class="card"><h3>Bot activity</h3><ul class="feed" id="events"></ul></div>
+      <div class="card"><h3>Alerts and errors</h3><ul class="feed" id="problems"></ul></div>
+    </div>
+  </section>
+
+  <p class="note foot">Read-only: this page never places or cancels an order. Past performance does not guarantee future results.</p>
+</main>
 <script src="/static/dashboard.js"></script>
 </body>
 </html>
