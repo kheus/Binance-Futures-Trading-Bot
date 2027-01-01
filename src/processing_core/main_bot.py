@@ -70,6 +70,10 @@ file_handler.setLevel(logging.INFO)
 console_handler = RichHandler(rich_tracebacks=True, markup=True)
 console_formatter = logging.Formatter("%(message)s")
 console_handler.setFormatter(console_formatter)
+# Binance's raw responses stay out of the console: rendering the 900 KB list of trading rules took
+# rich 7 s on the server, twice between an entry and its stop. The URLs carry request signatures.
+console_handler.addFilter(lambda r: r.levelno > logging.DEBUG
+                          or not str(r.msg).startswith(("raw response from server:", "url: ")))
 
 # === Configuration globale du logging ===
 logging.basicConfig(
@@ -758,8 +762,11 @@ def _daily_summary_text():
         for p in open_pos:
             amt = float(p["positionAmt"])
             stop = ts_manager.stops.get(p["symbol"]) if ts_manager else None
+            # This endpoint has no entryPrice: unrealized = (mark - entry) * amount, notional = mark * amount.
+            mark = abs(float(p["notional"]) / amt)
+            entry = mark - float(p["unrealizedProfit"]) / amt
             stop_txt = f" · stop {stop.stop_loss_price:g}" if stop and stop.active else " · ⚠️ no tracked stop"
-            lines.append(f"{'LONG' if amt > 0 else 'SHORT'} {p['symbol']} {abs(amt):g} @ {float(p['entryPrice']):g}"
+            lines.append(f"{'LONG' if amt > 0 else 'SHORT'} {p['symbol']} {abs(amt):g} @ {entry:.2f}"
                          f" · unrealized {float(p['unrealizedProfit']):+.2f}{stop_txt}")
     _refresh_guard()
     lines.append(f"Realized since bot start {risk_state['cumulative_pnl']:+.2f} USDT")

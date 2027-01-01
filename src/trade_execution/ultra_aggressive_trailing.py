@@ -2,6 +2,7 @@
 import logging
 import time
 import random
+import weakref
 from binance.um_futures import UMFutures
 # UMFutures (binance-futures-connector) raises binance.error.ClientError/ServerError, not
 # python-binance's BinanceAPIException - catching only the latter caught nothing at all.
@@ -12,7 +13,16 @@ from src.monitoring.alerting import send_telegram_alert
 
 logger = logging.getLogger(__name__)
 
+# Trading rules already read, per client: {symbol: (time, rules)}. They hardly ever change, and the
+# protective stop must not wait for another download of the whole list right after an entry.
+RULES_TTL = 3600
+_rules = weakref.WeakKeyDictionary()
+
 def get_exchange_precision(client, symbol):
+    known = _rules.setdefault(client, {})
+    read_at, rules = known.get(symbol, (0, None))
+    if rules and time.time() - read_at < RULES_TTL:
+        return dict(rules)
     try:
         info = client.exchange_info()
         symbol_info = next((s for s in info['symbols'] if s['symbol'] == symbol), None)
@@ -20,7 +30,7 @@ def get_exchange_precision(client, symbol):
             raise ValueError(f"Symbol {symbol} not found")
 
         filters = {f['filterType']: f for f in symbol_info['filters']}
-        return {
+        fresh = {
             'price_tick': float(filters['PRICE_FILTER']['tickSize']),
             'qty_step': float(filters['LOT_SIZE']['stepSize']),
             'min_qty': float(filters['LOT_SIZE']['minQty']),
@@ -28,8 +38,12 @@ def get_exchange_precision(client, symbol):
             'qty_precision': symbol_info.get('quantityPrecision', 0),
             'min_notional': float((filters.get('MIN_NOTIONAL') or {}).get('notional', 0) or 0)
         }
+        known[symbol] = (time.time(), fresh)
+        return dict(fresh)
     except Exception as e:
         logger.error(f"Error getting precision for {symbol}: {e}")
+        if rules:  # an hour-old rule is far better than the defaults below
+            return dict(rules)
         # Provide sensible defaults
         return {
             'price_tick': 0.0001,
